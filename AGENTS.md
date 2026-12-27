@@ -1,0 +1,18 @@
+# AGENTS — Shelf
+
+Read `README.md` first, then `docs/idea.md`.
+
+## Working agreements
+
+- This repo is pre-spec. Do not add implementation code or pick a tech stack until a spec or ADR records the decision.
+- Decisions go in `docs/adr/`; domain vocabulary goes in `GLOSSARY.md`; product requirements go in specs.
+- Keep prose plain and short.
+
+## Matt Pocock skills
+
+Matt Pocock's engineering skills are vendored in this repo from https://github.com/mattpocock/skills (commit recorded in `skills-lock.json`):
+
+- `.claude/skills/` — for Claude Code
+- `.agents/skills/` — for Codex / Pi / other agents using the universal path
+
+Use `/ask-matt` to pick the right skill. Run `/setup-matt-pocock-skills` once before first use of the engineering flow.
