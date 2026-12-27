@@ -1,16 +1,16 @@
-# Shelf
+# TailCloud
 
-**Your files on your shelf — a private cloud over Tailscale, shareable by link.**
+**A private cloud for your files — powered by Tailscale, shareable by link.**
 
-Shelf turns a drive or folder on your computer into a personal cloud: your other devices on [Tailscale](https://tailscale.com) see it as a network drive, and you can send any file or folder to someone outside your tailnet as a link they can download from (or upload to).
+TailCloud turns a drive or folder on your computer into a personal cloud: your other devices on [Tailscale](https://tailscale.com) see it as a network drive, and you can send any file or folder to someone outside your tailnet as a link they can download from (or upload to).
 
 > **Status: pre-spec scaffold.** No implementation yet. The product spec, architecture decisions and tickets are being written first (see `docs/`).
 
 ## The user story
 
 1. Install Tailscale.
-2. Install Shelf and point it at a drive or folder.
-3. The host appears to every other device on the tailnet that has Shelf installed.
+2. Install TailCloud and point it at a drive or folder.
+3. The host appears to every other device on the tailnet that has TailCloud installed.
 4. Share a file or folder outside the tailnet as a link — the recipient downloads or uploads, with no account and no Tailscale.
 
 It is a self-hosted blend of Dropbox (files on your devices), Google Drive (sharing) and WeTransfer (transfer links), using Tailscale for connectivity.

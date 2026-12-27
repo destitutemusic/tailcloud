@@ -1,4 +1,4 @@
-# AGENTS — Shelf
+# AGENTS — TailCloud
 
 Read `README.md` first, then `docs/idea.md`.
 

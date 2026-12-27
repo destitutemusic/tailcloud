@@ -1,4 +1,4 @@
-# Shelf — idea capture
+# TailCloud — idea capture
 
 Raw material from the first conversations, before grilling/spec work. Treat as input, not as ratified requirements.
 
@@ -18,7 +18,7 @@ Raw material from the first conversations, before grilling/spec work. Treat as i
    - share a specific file or folder as a link,
    - the recipient needs no Tailscale account and no app,
    - the recipient can download, and optionally upload into a share/drop.
-4. **Host visibility:** a host running Shelf shows up to other Shelf devices on the tailnet, with no manual IPs, ports or config.
+4. **Host visibility:** a host running TailCloud shows up to other TailCloud devices on the tailnet, with no manual IPs, ports or config.
 
 ## Constraints and design preferences noted so far
 
@@ -42,6 +42,6 @@ From an earlier advisory conversation — to be ratified or rejected during gril
 - **Both-ends requirement:** must every device run the app, or can a browser alone browse the tailnet shares?
 - **Sharing engine:** Tailscale Funnel directly, our own relay, or both? How do links work for hosts behind CGNAT?
 - **Identity:** single user with many devices, or multiple people? How are tailnet peers authorised to access a share — Tailscale identity, app-level accounts, or both?
-- **Storage model:** operate in place on the user's drive, or import into an app-managed store? How do edits made outside Shelf behave?
+- **Storage model:** operate in place on the user's drive, or import into an app-managed store? How do edits made outside TailCloud behave?
 - **Stack and packaging** for a truly simple install on each platform.
 - **Scope for v1** vs. later (sync, versions, mobile apps, quotas, …).
