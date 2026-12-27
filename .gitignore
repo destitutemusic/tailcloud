@@ -8,3 +8,7 @@ target/
 __pycache__/
 *.log
 .scratch/
+
+# OpenRig per-machine agent wiring (managed at seat launch)
+.mcp.json
+.claude/plugins/
