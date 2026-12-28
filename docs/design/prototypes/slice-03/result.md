@@ -1,7 +1,7 @@
 # Design handoff — Slice 03 Public Share Links prototypes (#23–#27)
 
 Queue row: `qitem-20261228195437-5e22f7b11bc923da`
-Branch: `docs/slice-03-design` from latest `origin/main` (`03728e9`, includes merged PR #36/#22) in worktree `/home/user/Projects/tailcloud-wt-design-03` → PR to `main` (open, not merged).
+Branch: `docs/slice-03-design` from latest `origin/main` (`03728e9`, includes merged PR #36/#22) in worktree `/home/user/Projects/tailcloud-wt-design-03` → PR to `main`: https://github.com/destitutemusic/tailcloud/pull/37 (open, not merged).
 
 ## Files (new files under `docs/design/prototypes/slice-03/` only)
 
