@@ -1,0 +1,10 @@
+[package]
+name = "tailcloud-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Core library for TailCloud: Tailscale adapter, host file service, discovery, Taildrive client and link server."
+
+[dependencies]

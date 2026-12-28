@@ -2,6 +2,9 @@ node_modules/
 dist/
 build/
 target/
+apps/tailcloud/src-tauri/gen/
+*.tsbuildinfo
+
 .env
 .env.*
 .DS_Store
