@@ -28,6 +28,28 @@ pub struct SharedFolder {
 
 pub const KIND_DOWNLOAD: &str = "download";
 pub const KIND_DROP: &str = "drop";
+pub const TARGET_KIND_FILE: &str = "file";
+pub const TARGET_KIND_FOLDER: &str = "folder";
+
+/// A public Share Link. `kind` is Download or Drop (fixed at creation); a
+/// Download link's `target` is a relative path within the Shared Folder and
+/// `target_kind` is file or folder. `password_hash` is reserved for #24.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareLink {
+    pub id: String,
+    pub token: String,
+    pub kind: String,
+    pub shared_folder_id: String,
+    pub target: String,
+    pub target_kind: String,
+    pub label: Option<String>,
+    pub expiry_days: Option<u32>,
+    pub password_hash: Option<String>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub revoked: bool,
+    pub revoked_at: Option<i64>,
+}
 
 /// Per-Shared-Folder policy for Client Link Requests. Requests are off by
 /// default; when enabled the defaults are Download only, max expiry 7 days,
@@ -163,7 +185,22 @@ impl Store {
                  expires_at INTEGER,
                  revoked INTEGER NOT NULL DEFAULT 0
              );
-             PRAGMA user_version = 2;",
+             CREATE TABLE IF NOT EXISTS share_links (
+                 id TEXT PRIMARY KEY,
+                 token TEXT NOT NULL UNIQUE,
+                 kind TEXT NOT NULL,
+                 shared_folder_id TEXT NOT NULL,
+                 target TEXT NOT NULL,
+                 target_kind TEXT NOT NULL,
+                 label TEXT,
+                 expiry_days INTEGER,
+                 password_hash TEXT,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER,
+                 revoked INTEGER NOT NULL DEFAULT 0,
+                 revoked_at INTEGER
+             );
+             PRAGMA user_version = 3;",
         )?;
 
         Ok(Self { conn })
@@ -383,4 +420,162 @@ impl Store {
         )?;
         Ok(changed > 0)
     }
+
+    // ---- Share Links -------------------------------------------------------------------------
+
+    pub fn insert_share_link(&self, link: &ShareLink) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO share_links
+                 (id, token, kind, shared_folder_id, target, target_kind, label,
+                  expiry_days, password_hash, created_at, expires_at, revoked, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                link.id,
+                link.token,
+                link.kind,
+                link.shared_folder_id,
+                link.target,
+                link.target_kind,
+                link.label,
+                link.expiry_days.map(i64::from),
+                link.password_hash,
+                link.created_at,
+                link.expires_at,
+                i64::from(link.revoked),
+                link.revoked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    const SHARE_LINK_COLUMNS: &'static str =
+        "id, token, kind, shared_folder_id, target, target_kind, label,
+         expiry_days, password_hash, created_at, expires_at, revoked, revoked_at";
+
+    fn select_share_links(
+        &self,
+        where_clause: &str,
+        param: &str,
+    ) -> Result<Vec<ShareLink>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM share_links {where_clause} ORDER BY created_at DESC, rowid DESC",
+            Self::SHARE_LINK_COLUMNS
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(params![param], parse_share_link_row)?;
+        let mut links = Vec::new();
+        for row in rows {
+            links.push(row?);
+        }
+        Ok(links)
+    }
+
+    /// All Share Links for one Shared Folder, newest first.
+    pub fn share_links_for(&self, shared_folder_id: &str) -> Result<Vec<ShareLink>, StoreError> {
+        self.select_share_links("WHERE shared_folder_id = ?1", shared_folder_id)
+    }
+
+    /// Every Share Link in the store (used for constant-time token lookup and
+    /// active-count maintenance).
+    pub fn share_links(&self) -> Result<Vec<ShareLink>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM share_links ORDER BY created_at DESC, rowid DESC",
+            Self::SHARE_LINK_COLUMNS
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map([], parse_share_link_row)?;
+        let mut links = Vec::new();
+        for row in rows {
+            links.push(row?);
+        }
+        Ok(links)
+    }
+
+    pub fn share_link_by_id(&self, id: &str) -> Result<Option<ShareLink>, StoreError> {
+        Ok(self
+            .select_share_links("WHERE id = ?1", id)?
+            .into_iter()
+            .next())
+    }
+
+    /// Constant-time token lookup: scans every row and compares the token
+    /// bytes without early return so unknown/expired/revoked paths do not leak
+    /// via timing.
+    pub fn find_share_link_by_token_constant_time(
+        &self,
+        token: &str,
+    ) -> Result<Option<ShareLink>, StoreError> {
+        let links = self.share_links()?;
+        let needle = token.as_bytes();
+        let mut matched: Option<ShareLink> = None;
+        for link in links {
+            if constant_time_eq(link.token.as_bytes(), needle) {
+                matched = Some(link);
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Marks a Share Link revoked permanently. Returns `false` when no link
+    /// has that id. Revoking an already-revoked link is a no-op success.
+    pub fn revoke_share_link(&self, id: &str, revoked_at: i64) -> Result<bool, StoreError> {
+        let exists = self.share_link_by_id(id)?.is_some();
+        if !exists {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "UPDATE share_links
+             SET revoked = 1, revoked_at = COALESCE(revoked_at, ?2)
+             WHERE id = ?1",
+            params![id, revoked_at],
+        )?;
+        Ok(true)
+    }
+
+    pub fn delete_share_link(&self, id: &str) -> Result<bool, StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM share_links WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    /// Number of active links: not revoked and not expired at `now`.
+    pub fn active_share_link_count(&self, now: i64) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM share_links
+             WHERE revoked = 0 AND (expires_at IS NULL OR expires_at > ?1)",
+            params![now],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut difference = u8::from(a.len() != b.len());
+    let length = a.len().min(b.len());
+    for index in 0..length {
+        difference |= a[index] ^ b[index];
+    }
+    difference == 0
+}
+
+fn parse_share_link_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareLink> {
+    Ok(ShareLink {
+        id: row.get(0)?,
+        token: row.get(1)?,
+        kind: row.get(2)?,
+        shared_folder_id: row.get(3)?,
+        target: row.get(4)?,
+        target_kind: row.get(5)?,
+        label: row.get(6)?,
+        expiry_days: row
+            .get::<_, Option<i64>>(7)?
+            .and_then(|days| u32::try_from(days).ok()),
+        password_hash: row.get(8)?,
+        created_at: row.get(9)?,
+        expires_at: row.get(10)?,
+        revoked: row.get::<_, i64>(11)? != 0,
+        revoked_at: row.get(12)?,
+    })
 }

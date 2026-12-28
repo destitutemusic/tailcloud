@@ -12,7 +12,9 @@ import { PortBusyScreen } from "./components/PortBusyScreen";
 import { QuitWarningDialog } from "./components/QuitWarningDialog";
 import { RemoveFolderDialog } from "./components/RemoveFolderDialog";
 import { RenameDialog } from "./components/RenameDialog";
+import { RevokeLinkDialog } from "./components/RevokeLinkDialog";
 import { SettingsScreen } from "./components/SettingsScreen";
+import { ShareFlow } from "./components/ShareFlow";
 import { Shell, type HostSection } from "./components/Shell";
 import { TailscaleRequiredScreen } from "./components/TailscaleRequiredScreen";
 import { WelcomeScreen } from "./components/WelcomeScreen";
@@ -25,6 +27,7 @@ import {
   type QuitWarning,
   type Readiness,
   type Settings,
+  type ShareLink,
   type SharedFolder,
   type TailscaleCheck,
 } from "./lib/bridge";
@@ -152,6 +155,18 @@ export default function App() {
   const [hostFolderLoading, setHostFolderLoading] = useState(false);
   const [hostFolderError, setHostFolderError] = useState<string | null>(null);
   const hostFolderRequestRef = useRef(0);
+
+  // Share Links for the open Host Shared Folder.
+  const [hostFolderLinks, setHostFolderLinks] = useState<ShareLink[]>([]);
+  const [hostFolderLinksLoading, setHostFolderLinksLoading] = useState(false);
+  const [hostFolderLinksError, setHostFolderLinksError] = useState<string | null>(
+    null,
+  );
+  const hostFolderLinksRequestRef = useRef(0);
+  const [shareTarget, setShareTarget] = useState<FileEntry | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<ShareLink | null>(null);
+  const [revokePending, setRevokePending] = useState(false);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
 
   // Client browsing over Taildrive.
   const [selectedHost, setSelectedHost] = useState<HostInfo | null>(null);
@@ -508,6 +523,9 @@ export default function App() {
         hostFolder?.sharedFolderId === removeTarget.sharedFolderId
       ) {
         setHostFolder(null);
+        setHostFolderLinks([]);
+        setShareTarget(null);
+        setRevokeTarget(null);
         setScreen("home");
       }
       setRemoveTarget(null);
@@ -593,6 +611,27 @@ export default function App() {
     }
   };
 
+  const refreshHostFolderLinks = async (
+    folder: SharedFolder,
+    showLoading = true,
+  ) => {
+    const requestId = ++hostFolderLinksRequestRef.current;
+    if (showLoading) setHostFolderLinksLoading(true);
+    setHostFolderLinksError(null);
+    try {
+      const links = await api.listShareLinks(folder.sharedFolderId);
+      if (requestId !== hostFolderLinksRequestRef.current) return;
+      setHostFolderLinks(links);
+    } catch {
+      if (requestId !== hostFolderLinksRequestRef.current) return;
+      setHostFolderLinksError("Try again.");
+    } finally {
+      if (requestId === hostFolderLinksRequestRef.current) {
+        setHostFolderLinksLoading(false);
+      }
+    }
+  };
+
   const handleOpenFolder = (
     folder: SharedFolder,
     tab: "contents" | "links",
@@ -602,13 +641,46 @@ export default function App() {
     setHostFolderEntries([]);
     setHostFolderError(null);
     setHostFolderLoading(false);
+    setHostFolderLinks([]);
+    setHostFolderLinksError(null);
+    setHostFolderLinksLoading(false);
+    setShareTarget(null);
+    setRevokeTarget(null);
+    setRevokeError(null);
     setScreen("host-folder");
     if (tab === "contents") void refreshHostFolder(folder);
+    void refreshHostFolderLinks(folder, true);
   };
 
   const handleHostFolderTabChange = (tab: "contents" | "links") => {
     setHostFolderTab(tab);
-    if (tab === "contents" && hostFolder) void refreshHostFolder(hostFolder);
+    if (!hostFolder) return;
+    if (tab === "contents") void refreshHostFolder(hostFolder);
+    else void refreshHostFolderLinks(hostFolder, true);
+  };
+
+  const handleOpenShare = (entry: FileEntry) => {
+    setShareTarget(entry);
+  };
+
+  const handleRevokeRequest = (link: ShareLink) => {
+    setRevokeTarget(link);
+    setRevokeError(null);
+  };
+
+  const handleRevokeConfirm = async () => {
+    if (!revokeTarget || revokePending) return;
+    setRevokePending(true);
+    setRevokeError(null);
+    try {
+      await api.revokeShareLink(revokeTarget.id);
+      setRevokeTarget(null);
+      if (hostFolder) void refreshHostFolderLinks(hostFolder, false);
+    } catch {
+      setRevokeError("Couldn't revoke the Share Link. Try again.");
+    } finally {
+      setRevokePending(false);
+    }
   };
 
   // ---- Client browsing over Taildrive --------------------------------------------------------
@@ -1025,28 +1097,33 @@ export default function App() {
         <h1 className="header-title">{hostFolder.name}</h1>
       </div>
     );
-    headerActions = (
-      <>
+    headerActions =
+      hostFolderTab === "contents" ? (
+        <>
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            onClick={() => handleHostFolderTabChange("links")}
+          >
+            Links
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => handleRemoveRequest(hostFolder)}
+          >
+            Remove folder
+          </button>
+        </>
+      ) : (
         <button
           type="button"
-          className="btn btn-outline btn-sm"
-          onClick={() =>
-            handleHostFolderTabChange(
-              hostFolderTab === "contents" ? "links" : "contents",
-            )
-          }
+          className="btn btn-primary btn-sm"
+          onClick={() => handleHostFolderTabChange("contents")}
         >
-          {hostFolderTab === "contents" ? "Links" : "Contents"}
+          Share a file or folder
         </button>
-        <button
-          type="button"
-          className="btn btn-ghost btn-sm"
-          onClick={() => handleRemoveRequest(hostFolder)}
-        >
-          Remove folder
-        </button>
-      </>
-    );
+      );
   } else if (screen === "client-folders" && host) {
     header = (
       <div className="header-breadcrumb">
@@ -1180,8 +1257,16 @@ export default function App() {
             entries={hostFolderEntries}
             loading={hostFolderLoading}
             error={hostFolderError}
+            links={hostFolderLinks}
+            linksLoading={hostFolderLinksLoading}
+            linksError={hostFolderLinksError}
             onTabChange={handleHostFolderTabChange}
             onRetry={() => void refreshHostFolder(hostFolder)}
+            onRetryLinks={() => void refreshHostFolderLinks(hostFolder, true)}
+            onShare={handleOpenShare}
+            onCopyLink={(url) => api.copyText(url)}
+            onRevokeLink={handleRevokeRequest}
+            onGoToContents={() => handleHostFolderTabChange("contents")}
           />
         ) : screen === "client-folders" && host ? (
           <ClientFoldersScreen
@@ -1261,6 +1346,36 @@ export default function App() {
           warning={quitWarning}
           onKeepRunning={() => setQuitWarning(null)}
           onQuitAnyway={handleQuitAnyway}
+        />
+      ) : null}
+
+      {shareTarget && hostFolder ? (
+        <ShareFlow
+          folder={hostFolder}
+          entry={shareTarget}
+          onClose={() => setShareTarget(null)}
+          onCreated={() => {
+            if (hostFolder) void refreshHostFolderLinks(hostFolder, false);
+          }}
+          onOpenLinks={() => {
+            setShareTarget(null);
+            handleHostFolderTabChange("links");
+          }}
+        />
+      ) : null}
+
+      {revokeTarget ? (
+        <RevokeLinkDialog
+          link={revokeTarget}
+          pending={revokePending}
+          error={revokeError}
+          onCancel={() => {
+            if (!revokePending) {
+              setRevokeTarget(null);
+              setRevokeError(null);
+            }
+          }}
+          onConfirm={() => void handleRevokeConfirm()}
         />
       ) : null}
 

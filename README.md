@@ -4,7 +4,7 @@
 
 TailCloud turns a drive or folder on your computer into a personal cloud: your other devices on [Tailscale](https://tailscale.com) see it as a network drive, and you can send any file or folder to someone outside your tailnet as a link they can download from (or upload to).
 
-> **Status: early v1 build.** The spec, architecture decisions and user flows are written in `docs/`. The monorepo workspace, Tauri 2 desktop app, Host onboarding (Tailscale check, folder attach, guided Taildrive policy step), Shared Folders backed by the Tailscale CLI and a local SQLite store, the 47800 Host app service (`GET /tailcloud/v1/hello` plus `whois`-gated Link Request routes), desktop host discovery with the Devices list and port-busy screen, Host announcements for the mobile listener, and the Taildrive WebDAV client with Client browsing and Host local folder views are in place; later tickets add Share Links.
+> **Status: early v1 build.** The spec, architecture decisions and user flows are written in `docs/`. The monorepo workspace, Tauri 2 desktop app, Host onboarding (Tailscale check, folder attach, guided Taildrive policy step), Shared Folders backed by the Tailscale CLI and a local SQLite store, the 47800 Host app service (`GET /tailcloud/v1/hello` plus `whois`-gated Link Request routes), desktop host discovery with the Devices list and port-busy screen, Host announcements for the mobile listener, the Taildrive WebDAV client with Client browsing and Host local folder views, and Download Links end to end (Share Link store, loopback link server, Funnel port choice/mount lifecycle, Share sheet and Links tab) are in place; later tickets add password protection, Drop Links, full link management/logs and Client Link Requests.
 
 ## The user story
 
@@ -63,7 +63,7 @@ pnpm --filter @tailcloud/app tauri build --debug --no-bundle
 xvfb-run -a node scripts/desktop-smoke.mjs   # on Linux; needs a display otherwise
 ```
 
-The smoke run uses `TAILCLOUD_DATA_DIR` for an isolated store and `TAILCLOUD_DISABLE_AUTOSTART=1` so it never changes the machine's login items. Its fake Tailscale CLI reports the seeded `documents` share in `drive list` so seeded Host Shared Folders stay available. The Taildrive WebDAV client and Client browsing have loopback stub-server and mocked-command UI coverage in `cargo test` and `pnpm test`.
+The smoke run uses `TAILCLOUD_DATA_DIR` for an isolated store and `TAILCLOUD_DISABLE_AUTOSTART=1` so it never changes the machine's login items. Its fake Tailscale CLI reports the seeded `documents` share in `drive list` so seeded Host Shared Folders stay available, and points `TAILCLOUD_TAILSCALE_SOCKET` at a nonexistent path so smoke never reads or writes the machine's real ServeConfig. The Taildrive WebDAV client, Client browsing, Download Links link server and Funnel reconciliation have loopback seam and mocked-command UI coverage in `cargo test` and `pnpm test`.
 
 CI (`.github/workflows/ci.yml`) runs rustfmt, clippy, `cargo test`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, the Linux desktop smoke test, and builds the app on Linux, Windows and macOS on every push and pull request.
 

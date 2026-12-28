@@ -8,6 +8,7 @@ interface FileTableProps {
   disabled?: boolean;
   onOpenFolder?: (entry: FileEntry) => void;
   renderActions?: (entry: FileEntry, closeMenu: () => void) => ReactNode;
+  renderInlineActions?: (entry: FileEntry) => ReactNode;
 }
 
 export function FileTable({
@@ -15,6 +16,7 @@ export function FileTable({
   disabled = false,
   onOpenFolder,
   renderActions,
+  renderInlineActions,
 }: FileTableProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
 
@@ -53,7 +55,11 @@ export function FileTable({
             </td>
             <td className="num">{entry.modified ?? "—"}</td>
             <td className="num">
-              {renderActions ? (
+              {renderInlineActions ? (
+                <span className="inline-actions">
+                  {renderInlineActions(entry)}
+                </span>
+              ) : renderActions ? (
                 <div className="row-menu">
                   <button
                     type="button"

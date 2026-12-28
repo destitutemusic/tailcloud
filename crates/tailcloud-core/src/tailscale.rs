@@ -6,8 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(unix)]
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+#[cfg(unix)]
+use std::time::Duration;
 
 /// Minimum Tailscale version that supports Taildrive sharing.
 pub const MIN_TAILSCALE_VERSION: (u64, u64, u64) = (1, 64, 0);
@@ -28,6 +32,8 @@ pub enum TailscaleError {
     InvalidInput(String),
     /// `whois` resolved no user (for example a tagged node).
     WhoIsNoUser(String),
+    /// A ServeConfig write lost the ETag/If-Match race.
+    PreconditionFailed(String),
 }
 
 impl fmt::Display for TailscaleError {
@@ -41,6 +47,9 @@ impl fmt::Display for TailscaleError {
             Self::InvalidOutput(message) => write!(f, "unexpected Tailscale output: {message}"),
             Self::InvalidInput(message) => write!(f, "invalid Tailscale input: {message}"),
             Self::WhoIsNoUser(message) => write!(f, "no Tailscale user for source: {message}"),
+            Self::PreconditionFailed(message) => {
+                write!(f, "Tailscale Serve config changed concurrently: {message}")
+            }
         }
     }
 }
@@ -133,6 +142,13 @@ pub struct WhoisIdentity {
     pub user_id: Option<String>,
 }
 
+/// Read-modify-write snapshot of tailscaled's ServeConfig with its ETag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServeConfigSnapshot {
+    pub config: serde_json::Value,
+    pub etag: Option<String>,
+}
+
 /// All Tailscale access the app needs, injected as a trait in tests.
 pub trait TailscaleAdapter: Send + Sync {
     fn status(&self) -> Result<TailscaleStatus, TailscaleError>;
@@ -140,6 +156,28 @@ pub trait TailscaleAdapter: Send + Sync {
     fn drive_unshare(&self, name: &str) -> Result<(), TailscaleError>;
     fn drive_list(&self) -> Result<Vec<DriveShare>, TailscaleError>;
     fn whois(&self, addr: &str) -> Result<WhoisIdentity, TailscaleError>;
+
+    /// Reads ServeConfig plus its ETag from tailscaled. The default keeps
+    /// older test adapters compiling until they implement Funnel support.
+    fn get_serve_config(&self) -> Result<ServeConfigSnapshot, TailscaleError> {
+        Err(TailscaleError::CommandFailed {
+            command: "serve-config".into(),
+            message: "ServeConfig is not supported by this adapter".into(),
+        })
+    }
+
+    /// Writes ServeConfig using the supplied ETag as `If-Match`.
+    fn set_serve_config(
+        &self,
+        config: &serde_json::Value,
+        if_match: Option<&str>,
+    ) -> Result<(), TailscaleError> {
+        let _ = (config, if_match);
+        Err(TailscaleError::CommandFailed {
+            command: "serve-config".into(),
+            message: "ServeConfig is not supported by this adapter".into(),
+        })
+    }
 }
 
 /// Why Tailscale cannot be used for onboarding or attaching a folder.
@@ -246,6 +284,182 @@ impl TailscaleAdapter for CliTailscale {
         let output = self.run(&["whois", "--json", addr])?;
         parse_whois_json(&output)
     }
+
+    fn get_serve_config(&self) -> Result<ServeConfigSnapshot, TailscaleError> {
+        let (status, headers, body) = localapi_http("GET", "/localapi/v0/serve-config", &[], &[])?;
+        if status == 403 {
+            return Err(TailscaleError::CommandFailed {
+                command: "serve-config".into(),
+                message: "serve config denied".into(),
+            });
+        }
+        if status != 200 {
+            return Err(TailscaleError::CommandFailed {
+                command: "serve-config".into(),
+                message: format!("HTTP {status}: {}", String::from_utf8_lossy(&body).trim()),
+            });
+        }
+        let config: serde_json::Value = serde_json::from_slice(&body).map_err(|err| {
+            TailscaleError::InvalidOutput(format!("invalid ServeConfig JSON: {err}"))
+        })?;
+        if !config.is_object() {
+            return Err(TailscaleError::InvalidOutput(
+                "ServeConfig is not a JSON object".into(),
+            ));
+        }
+        let etag = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            .map(|(_, value)| value.clone());
+        Ok(ServeConfigSnapshot { config, etag })
+    }
+
+    fn set_serve_config(
+        &self,
+        config: &serde_json::Value,
+        if_match: Option<&str>,
+    ) -> Result<(), TailscaleError> {
+        let body = serde_json::to_vec(config).map_err(|err| {
+            TailscaleError::InvalidInput(format!("could not encode ServeConfig: {err}"))
+        })?;
+        let mut headers = vec![("Content-Type", "application/json")];
+        if let Some(etag) = if_match {
+            headers.push(("If-Match", etag));
+        }
+        let (status, _, response_body) =
+            localapi_http("POST", "/localapi/v0/serve-config", &headers, &body)?;
+        match status {
+            200 => Ok(()),
+            412 => Err(TailscaleError::PreconditionFailed(
+                "If-Match ETag did not match".into(),
+            )),
+            403 => Err(TailscaleError::CommandFailed {
+                command: "serve-config".into(),
+                message: "serve config denied".into(),
+            }),
+            _ => Err(TailscaleError::CommandFailed {
+                command: "serve-config".into(),
+                message: format!(
+                    "HTTP {status}: {}",
+                    String::from_utf8_lossy(&response_body).trim()
+                ),
+            }),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn tailscale_socket_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("TAILCLOUD_TAILSCALE_SOCKET") {
+        return Some(PathBuf::from(path));
+    }
+    [
+        "/var/run/tailscale/tailscaled.sock",
+        "/run/tailscale/tailscaled.sock",
+        "/var/run/tailscaled.socket",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|path| path.exists())
+}
+
+type LocalApiHttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+#[cfg(unix)]
+fn localapi_http(
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<LocalApiHttpResponse, TailscaleError> {
+    use std::os::unix::net::UnixStream;
+
+    let socket = tailscale_socket_path().ok_or(TailscaleError::NotRunning)?;
+    let mut stream = UnixStream::connect(&socket).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound
+        | std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::BrokenPipe => TailscaleError::NotRunning,
+        std::io::ErrorKind::PermissionDenied => TailscaleError::CommandFailed {
+            command: "serve-config".into(),
+            message: format!("cannot access {}: {err}", socket.display()),
+        },
+        _ => TailscaleError::CommandFailed {
+            command: "serve-config".into(),
+            message: err.to_string(),
+        },
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|_| stream.write_all(body))
+        .and_then(|_| stream.flush())
+        .map_err(|err| TailscaleError::CommandFailed {
+            command: "serve-config".into(),
+            message: err.to_string(),
+        })?;
+
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|err| TailscaleError::CommandFailed {
+            command: "serve-config".into(),
+            message: err.to_string(),
+        })?;
+    parse_localapi_response(&response)
+}
+
+#[cfg(not(unix))]
+fn localapi_http(
+    _method: &str,
+    _path: &str,
+    _headers: &[(&str, &str)],
+    _body: &[u8],
+) -> Result<LocalApiHttpResponse, TailscaleError> {
+    Err(TailscaleError::CommandFailed {
+        command: "serve-config".into(),
+        message: "ServeConfig management is not available on this platform".into(),
+    })
+}
+
+fn parse_localapi_response(response: &[u8]) -> Result<LocalApiHttpResponse, TailscaleError> {
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| {
+            TailscaleError::InvalidOutput("LocalAPI response has no header end".into())
+        })?;
+    let head = String::from_utf8_lossy(&response[..split]);
+    let body = response[split + 4..].to_vec();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| {
+        TailscaleError::InvalidOutput("LocalAPI response has no status line".into())
+    })?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            TailscaleError::InvalidOutput(format!("bad LocalAPI status line: {status_line}"))
+        })?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    Ok((status, headers, body))
 }
 
 fn is_not_running(message: &str) -> bool {

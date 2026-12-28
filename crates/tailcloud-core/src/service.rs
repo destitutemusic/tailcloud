@@ -41,12 +41,18 @@ impl fmt::Display for BindError {
 
 impl std::error::Error for BindError {}
 
-struct BoundListeners {
+pub(crate) struct BoundListeners {
     listeners: Vec<TcpListener>,
     addrs: Vec<SocketAddr>,
 }
 
-fn bind_listeners(addrs: &[SocketAddr]) -> Result<BoundListeners, BindError> {
+impl BoundListeners {
+    pub(crate) fn addresses(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+}
+
+pub(crate) fn bind_listeners(addrs: &[SocketAddr]) -> Result<BoundListeners, BindError> {
     let mut listeners = Vec::new();
     let mut bound = Vec::new();
     for addr in addrs {
@@ -89,7 +95,7 @@ pub(crate) struct RunningServer {
 }
 
 impl RunningServer {
-    fn spawn(bound: BoundListeners, router: Router) -> Self {
+    pub(crate) fn spawn(bound: BoundListeners, router: Router) -> Self {
         let (stop, _) = watch::channel(false);
         let thread_stop = stop.clone();
         let addrs = bound.addrs.clone();

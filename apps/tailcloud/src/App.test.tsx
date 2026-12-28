@@ -6,8 +6,10 @@ import App from "./App";
 import type {
   Bootstrap,
   FileEntry,
+  FunnelStatus,
   HostInfo,
   Readiness,
+  ShareLink,
   SharedFolder,
 } from "./lib/bridge";
 import {
@@ -58,6 +60,7 @@ const ready: Readiness = { state: "ready", version: "1.104.7" };
 const defaultHandlers: Record<string, Handler> = {
   discover_hosts: () => [],
   ensure_host_service: () => ({ state: "stopped" }),
+  list_share_links: () => [],
 };
 
 function mockInvoke(handlers: Record<string, Handler>) {
@@ -91,6 +94,36 @@ function fileEntry(overrides: Partial<FileEntry> = {}) {
     isDir: false,
     size: 14 * 1024,
     modified: "26 Dec, 11:08",
+    ...overrides,
+  };
+}
+
+function shareLink(overrides: Partial<ShareLink> = {}): ShareLink {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    id: "lnk-1",
+    kind: "download",
+    sharedFolderId: "documents",
+    target: "Q3 report.pdf",
+    targetKind: "file",
+    label: "Q3 report for Alex",
+    expiryDays: 7,
+    createdAt: now,
+    expiresAt: now + 6 * 86_400 + 12 * 3600,
+    revoked: false,
+    status: "active",
+    url: "https://host.example.ts.net:10000/s/token-one",
+    ...overrides,
+  };
+}
+
+function funnelReady(overrides: Partial<FunnelStatus> = {}): FunnelStatus {
+  return {
+    state: "ready",
+    funnelPort: 10000,
+    linkPort: 41234,
+    command: "tailscale funnel --bg --https=10000 http://127.0.0.1:41234",
+    mounted: false,
     ...overrides,
   };
 }
@@ -496,7 +529,7 @@ describe("Home and Shared Folder removal", () => {
     render(<App />);
     expect(
       await screen.findByText(
-        "Tailscale is off. Start Tailscale to reach your Tailnet.",
+        "Tailscale is off. Start Tailscale to reach your Tailnet and create Share Links.",
       ),
     ).toBeInTheDocument();
     expect(screen.getAllByText("Tailscale off").length).toBeGreaterThan(0);
@@ -913,18 +946,17 @@ describe("Host local Shared Folder view (#22)", () => {
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: /Links/ }));
-    expect(
-      screen.getByText("Share Links for this Shared Folder"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("No Share Links yet")).toBeInTheDocument();
     expect(
       screen.getByText(
-        "Download Links, Drop Links, Client Link Requests and the activity log are added in Slice 03.",
+        "Share a file or folder from the Contents tab to send it to someone outside your Tailnet.",
       ),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(
-        "Client link requests are off by default for every new Shared Folder.",
-      ),
+      screen.getByText("Share Links only work while this Host is online."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/A link is active until it expires or you revoke it\./),
     ).toBeInTheDocument();
     expect(
       screen.queryByText("Q3 report.pdf"),
@@ -1291,7 +1323,7 @@ describe("Client browsing over Taildrive (#22)", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByText(
-        "Tailscale is off. Start Tailscale to reach your Tailnet.",
+        "Tailscale is off. Start Tailscale to reach your Tailnet and create Share Links.",
       ),
     ).toBeInTheDocument();
     const downloadButton = screen.getByRole("button", {
@@ -1633,5 +1665,528 @@ describe("Client file browser actions and dialogs (#22)", () => {
     ).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Upload" }).length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByRole("button", { name: "New folder" }).length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("Download Links: Share sheet, Links tab and Funnel step (#23)", () => {
+  const nowSecs = () => Math.floor(Date.now() / 1000);
+
+  async function openFolderForSharing(
+    user: ReturnType<typeof userEvent.setup>,
+    handlers: Record<string, Handler> = {},
+  ) {
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [folder()],
+          tailscaleAvailable: true,
+          hostService: "running",
+        }),
+      list_host_folder: () => [
+        fileEntry({
+          name: "Inbox",
+          isDir: true,
+          size: null,
+          modified: "28 Dec, 09:14",
+        }),
+        fileEntry({
+          name: "Q3 report.pdf",
+          size: 2516582,
+          modified: "27 Dec, 16:42",
+        }),
+      ],
+      list_share_links: () => [],
+      ...handlers,
+    });
+    render(<App />);
+    const card = await screen.findByRole("article", { name: "Documents" });
+    await user.click(within(card).getByRole("button", { name: "Open" }));
+    await screen.findByRole("heading", { level: 1, name: "Documents" });
+    await screen.findByText("Q3 report.pdf");
+  }
+
+  async function openShareChoice(
+    user: ReturnType<typeof userEvent.setup>,
+    handlers: Record<string, Handler> = {},
+  ) {
+    await openFolderForSharing(user, handlers);
+    const row = screen.getByText("Q3 report.pdf").closest("tr");
+    expect(row).not.toBeNull();
+    await user.click(
+      within(row as HTMLElement).getByRole("button", { name: "Share" }),
+    );
+    return screen.findByRole("dialog");
+  }
+
+  it("opens the Share choice and the no-password Download Link form with default 7 days", async () => {
+    const user = userEvent.setup();
+    let funnelCalls = 0;
+    const choice = await openShareChoice(user, {
+      get_funnel_status: () => {
+        funnelCalls += 1;
+        return funnelReady();
+      },
+    });
+
+    expect(
+      within(choice).getByRole("heading", { name: "Share Q3 report.pdf" }),
+    ).toBeInTheDocument();
+    expect(
+      within(choice).getByText(
+        "Choose what people outside your Tailnet can do with this item.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(choice).getByText(
+        "Recipients can download this file or folder.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(choice).getByText(
+        "Recipients can upload files into a folder without seeing its contents.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(choice).getByRole("button", { name: "Drop Link" }),
+    ).toBeDisabled();
+    expect(
+      within(choice).getByText(/Request a link is available to Clients/),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(choice).getByRole("button", { name: "Download Link" }),
+    );
+    expect(funnelCalls).toBe(1);
+    const form = await screen.findByRole("dialog");
+    expect(
+      within(form).getByRole("heading", { name: "Create a Download Link" }),
+    ).toBeInTheDocument();
+    expect(
+      within(form).getByText("Target: Q3 report.pdf · Documents"),
+    ).toBeInTheDocument();
+    expect(within(form).getByLabelText("Label (optional)")).toHaveAttribute(
+      "placeholder",
+      "e.g. Q3 report for Alex",
+    );
+    expect(within(form).getByRole("radio", { name: "7 days" })).toBeChecked();
+    expect(
+      within(form).getByRole("radio", { name: "1 day" }),
+    ).not.toBeChecked();
+    expect(
+      within(form).getByRole("radio", { name: "30 days" }),
+    ).toBeInTheDocument();
+    expect(
+      within(form).getByRole("radio", { name: "Never" }),
+    ).toBeInTheDocument();
+    expect(within(form).queryByText(/password/i)).not.toBeInTheDocument();
+    expect(
+      within(form).getByText("This link only works while this Host is online."),
+    ).toBeInTheDocument();
+    expect(
+      within(form).getByText(
+        /If TailCloud or this computer goes offline, recipients see an error — files are not queued or relayed\./,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(form).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("creates a Download Link, shows the created state, copies the URL and refreshes Links", async () => {
+    const user = userEvent.setup();
+    const createDeferred = deferred<ShareLink>();
+    const created = shareLink({
+      label: "Q3 report for Alex",
+      expiryDays: 30,
+      expiresAt: nowSecs() + 30 * 86_400,
+      url: "https://host.example.ts.net:10000/s/created-token",
+    });
+    const choice = await openShareChoice(user, {
+      get_funnel_status: () => funnelReady(),
+      list_share_links: () => [],
+      create_share_link: () => createDeferred.promise,
+      copy_text: () => undefined,
+    });
+    await user.click(
+      within(choice).getByRole("button", { name: "Download Link" }),
+    );
+    const form = await screen.findByRole("dialog");
+    await user.type(
+      within(form).getByLabelText("Label (optional)"),
+      "Q3 report for Alex",
+    );
+    await user.click(within(form).getByRole("radio", { name: "30 days" }));
+    await user.click(within(form).getByRole("button", { name: "Create link" }));
+
+    expect(await screen.findByText("Creating Share Link…")).toBeInTheDocument();
+    expect(callsTo("create_share_link").at(-1)?.[1]).toEqual({
+      sharedFolderId: "documents",
+      target: "Q3 report.pdf",
+      label: "Q3 report for Alex",
+      expiryDays: 30,
+    });
+
+    createDeferred.resolve(created);
+    expect(
+      await screen.findByRole("heading", { name: "Share Link created" }),
+    ).toBeInTheDocument();
+    const urlInput = screen.getByLabelText("Link");
+    expect(urlInput).toHaveValue(created.url);
+    expect(urlInput).toHaveAttribute("readonly");
+    expect(
+      screen.getByText("This link only works while this Host is online."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "It is active until it expires or you revoke it.",
+        { exact: false },
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Copy link" }));
+    expect(callsTo("copy_text").at(-1)?.[1]).toEqual({ text: created.url });
+    expect(await screen.findByText("Copied to clipboard")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(callsTo("list_share_links").length).toBeGreaterThanOrEqual(2),
+    );
+  });
+
+  it("shows the creation failure dialog and retries with the default expiry and no label", async () => {
+    const user = userEvent.setup();
+    let createCalls = 0;
+    const choice = await openShareChoice(user, {
+      get_funnel_status: () => funnelReady(),
+      create_share_link: () => {
+        createCalls += 1;
+        if (createCalls === 1) {
+          throw { code: "funnel_error", message: "mount failed" };
+        }
+        return shareLink({
+          label: null,
+          url: "https://host.example.ts.net:10000/s/retry-token",
+        });
+      },
+    });
+    await user.click(
+      within(choice).getByRole("button", { name: "Download Link" }),
+    );
+    const form = await screen.findByRole("dialog");
+    await user.click(within(form).getByRole("button", { name: "Create link" }));
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Couldn't create the Share Link",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Check that Tailscale Funnel is enabled and a Funnel port is available, then try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("No relay fallback and no automatic port switch."),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(
+      await screen.findByRole("heading", { name: "Share Link created" }),
+    ).toBeInTheDocument();
+    expect(callsTo("create_share_link")).toHaveLength(2);
+    expect(callsTo("create_share_link").at(-1)?.[1]).toEqual({
+      sharedFolderId: "documents",
+      target: "Q3 report.pdf",
+      label: null,
+      expiryDays: 7,
+    });
+  });
+
+  it("shows the guided Funnel approval step, checks, reports failure and proceeds when ready", async () => {
+    const user = userEvent.setup();
+    const approval: FunnelStatus = {
+      state: "approval_required",
+      funnelPort: 10000,
+      linkPort: 41234,
+      command: "tailscale funnel --bg --https=10000 http://127.0.0.1:41234",
+      mounted: false,
+    };
+    let funnelCalls = 0;
+    const recheckDeferred = deferred<FunnelStatus>();
+    const choice = await openShareChoice(user, {
+      get_funnel_status: () => {
+        funnelCalls += 1;
+        if (funnelCalls === 1) return approval;
+        if (funnelCalls === 2) return recheckDeferred.promise;
+        return funnelReady();
+      },
+      copy_text: () => undefined,
+    });
+    await user.click(
+      within(choice).getByRole("button", { name: "Download Link" }),
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Enable public links once" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Chosen Funnel port: 10000")).toBeInTheDocument();
+    const commandText = screen.getByText(approval.command as string);
+    expect(commandText).toBeInTheDocument();
+    expect(commandText.textContent).not.toContain("reset");
+    expect(commandText.textContent).toContain("--https=10000");
+    expect(
+      screen.getByText(/TailCloud supplies the chosen free Funnel port/),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Copy command" }));
+    expect(callsTo("copy_text").at(-1)?.[1]).toEqual({ text: approval.command });
+    expect(await screen.findByText("Copied to clipboard")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Recheck" }));
+    expect(
+      await screen.findByText("Checking Funnel access…"),
+    ).toBeInTheDocument();
+    recheckDeferred.resolve(approval);
+    expect(
+      await screen.findByText("Funnel isn't enabled for this Tailnet yet."),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Recheck" }));
+    expect(
+      await screen.findByRole("heading", { name: "Create a Download Link" }),
+    ).toBeInTheDocument();
+    expect(funnelCalls).toBe(3);
+  });
+
+  it("shows the all-Funnel-ports-taken state and Maybe later returns to the folder", async () => {
+    const user = userEvent.setup();
+    const choice = await openShareChoice(user, {
+      get_funnel_status: () => ({
+        state: "ports_taken",
+        funnelPort: null,
+        linkPort: 41234,
+        command: null,
+        mounted: false,
+      }),
+    });
+    await user.click(
+      within(choice).getByRole("button", { name: "Download Link" }),
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Public Share Links are unavailable",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Ports 443, 8443 and 10000 are in use by other services. Free one and recheck.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/TailCloud never touches Serve-private handlers/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Recheck" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Maybe later" }));
+    expect(
+      screen.queryByRole("heading", {
+        name: "Public Share Links are unavailable",
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Q3 report.pdf")).toBeInTheDocument();
+  });
+
+  it("blocks creating with the Host offline dialog and rechecks successfully", async () => {
+    const user = userEvent.setup();
+    let funnelCalls = 0;
+    const choice = await openShareChoice(user, {
+      get_funnel_status: () => {
+        funnelCalls += 1;
+        if (funnelCalls === 1) {
+          throw { code: "tailscale_unavailable", message: "Tailscale is not running." };
+        }
+        return funnelReady();
+      },
+    });
+    await user.click(
+      within(choice).getByRole("button", { name: "Download Link" }),
+    );
+    expect(
+      await screen.findByRole("heading", { name: "This Host is offline" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "A Share Link won't work until TailCloud and Tailscale are running on this Host. Recipients see a browser/Tailscale error or 502 — there is no queueing or relay fallback.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Recheck" }));
+    expect(
+      await screen.findByRole("heading", { name: "Create a Download Link" }),
+    ).toBeInTheDocument();
+    expect(funnelCalls).toBe(2);
+  });
+
+  it("lists active, expired and revoked Share Links with copy, and confirms permanent revoke with failure handling", async () => {
+    const user = userEvent.setup();
+    const now = nowSecs();
+    const active1 = shareLink({
+      id: "lnk-1",
+      label: "Q3 report for Alex",
+      target: "Q3 report.pdf",
+      targetKind: "file",
+      expiresAt: now + 6 * 86_400 + 12 * 3600,
+      url: "https://host.example.ts.net:10000/s/token-one",
+    });
+    const active2 = shareLink({
+      id: "lnk-2",
+      label: "Team handoff",
+      target: "Inbox",
+      targetKind: "folder",
+      expiryDays: null,
+      expiresAt: null,
+      url: "https://host.example.ts.net:10000/s/token-two",
+    });
+    const expired = shareLink({
+      id: "lnk-3",
+      label: "Old handoff",
+      target: "archive.zip",
+      targetKind: "file",
+      expiresAt: now - 3 * 86_400 - 12 * 3600,
+      status: "expired",
+      url: "https://host.example.ts.net:10000/s/token-three",
+    });
+    const revoked = shareLink({
+      id: "lnk-4",
+      label: "Revoked sample",
+      target: "notes.md",
+      targetKind: "file",
+      expiresAt: now - 2 * 86_400 - 12 * 3600,
+      revoked: true,
+      status: "revoked",
+      url: "https://host.example.ts.net:10000/s/token-four",
+    });
+    let linksResponse = [active1, active2, expired, revoked];
+    let revokeCalls = 0;
+    const revokeDeferred = deferred<ShareLink>();
+    await openFolderForSharing(user, {
+      list_share_links: () => linksResponse,
+      copy_text: () => undefined,
+      revoke_share_link: () => {
+        revokeCalls += 1;
+        if (revokeCalls === 1) {
+          throw { code: "io_error", message: "failed" };
+        }
+        return revokeDeferred.promise;
+      },
+    });
+    await user.click(screen.getByRole("tab", { name: /Links/ }));
+    expect(await screen.findByText("Q3 report for Alex")).toBeInTheDocument();
+
+    const table = screen.getByRole("table");
+    expect(within(table).getByText("Link")).toBeInTheDocument();
+    expect(within(table).getByText("Permission")).toBeInTheDocument();
+    expect(within(table).getByText("Expiry")).toBeInTheDocument();
+    expect(within(table).getByText("Status")).toBeInTheDocument();
+    expect(within(table).getByText("Actions")).toBeInTheDocument();
+    expect(within(table).getByText("Q3 report for Alex")).toBeInTheDocument();
+    expect(within(table).getByText("Team handoff")).toBeInTheDocument();
+    expect(within(table).getByText("Inbox/")).toBeInTheDocument();
+    expect(within(table).getByText("Old handoff")).toBeInTheDocument();
+    expect(within(table).getByText("Revoked sample")).toBeInTheDocument();
+    expect(within(table).getAllByText("Download")).toHaveLength(4);
+    expect(within(table).getByText("Expires in 6 days")).toBeInTheDocument();
+    expect(within(table).getByText("Never")).toBeInTheDocument();
+    expect(within(table).getByText("Expired 3 days ago")).toBeInTheDocument();
+    expect(within(table).getByText("Expired 2 days ago")).toBeInTheDocument();
+    expect(within(table).getAllByText("Active")).toHaveLength(2);
+    expect(within(table).getByText("Expired")).toBeInTheDocument();
+    expect(within(table).getByText("Revoked")).toBeInTheDocument();
+    expect(
+      within(table).getAllByRole("button", { name: "Revoke" }),
+    ).toHaveLength(2);
+    expect(
+      within(table).getAllByRole("button", { name: "Copy" }),
+    ).toHaveLength(4);
+    expect(within(table).queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+    expect(within(table).queryByRole("button", { name: "Log" })).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Links/ })).toHaveTextContent("2");
+
+    const firstRow = screen
+      .getByText("Q3 report for Alex")
+      .closest("tr") as HTMLElement;
+    await user.click(within(firstRow).getByRole("button", { name: "Copy" }));
+    expect(callsTo("copy_text").at(-1)?.[1]).toEqual({ text: active1.url });
+    expect(await screen.findByText("Copied to clipboard")).toBeInTheDocument();
+    expect(
+      within(firstRow).getByRole("button", { name: "Copied" }),
+    ).toBeInTheDocument();
+
+    await user.click(within(firstRow).getByRole("button", { name: "Revoke" }));
+    let dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: "Revoke this Share Link?" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        'This link stops working immediately and cannot be restored. Anyone opening it will see "This link is no longer available."',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(callsTo("revoke_share_link")).toHaveLength(0);
+
+    await user.click(within(firstRow).getByRole("button", { name: "Revoke" }));
+    dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Revoke link" }));
+    expect(
+      await within(dialog).findByText(
+        "Couldn't revoke the Share Link. Try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(callsTo("revoke_share_link").at(-1)?.[1]).toEqual({ id: "lnk-1" });
+
+    linksResponse = [
+      { ...active1, revoked: true, status: "revoked" as const },
+      active2,
+      expired,
+      revoked,
+    ];
+    await user.click(within(dialog).getByRole("button", { name: "Revoke link" }));
+    expect(
+      await within(dialog).findByText("Revoking Share Link…"),
+    ).toBeInTheDocument();
+    revokeDeferred.resolve({ ...active1, revoked: true, status: "revoked" });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /Links/ })).toHaveTextContent("1"),
+    );
+  });
+
+  it("shows the empty Links tab with reserved later-ticket notes and Go to Contents", async () => {
+    const user = userEvent.setup();
+    await openFolderForSharing(user, { list_share_links: () => [] });
+    await user.click(screen.getByRole("tab", { name: /Links/ }));
+    expect(await screen.findByText("No Share Links yet")).toBeInTheDocument();
+    expect(screen.getByText("Reserved for later tickets")).toBeInTheDocument();
+    expect(screen.getByText("NOT IN #23")).toBeInTheDocument();
+    expect(screen.getAllByText("Later · #26")).toHaveLength(2);
+    expect(screen.getByText("Later · #27")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Log" })).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Share a file or folder" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Links/ })).toHaveTextContent("0");
+
+    await user.click(screen.getByRole("button", { name: "Go to Contents" }));
+    expect(await screen.findByText("Q3 report.pdf")).toBeInTheDocument();
   });
 });

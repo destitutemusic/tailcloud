@@ -108,7 +108,8 @@ export function Shell({
           <div className="banner bad" role="status">
             <span className="b-tag">Tailscale off</span>
             <span className="b-msg">
-              Tailscale is off. Start Tailscale to reach your Tailnet.
+              Tailscale is off. Start Tailscale to reach your Tailnet and
+              create Share Links.
             </span>
             {tailscaleMissing && onOpenDownload ? (
               <button
