@@ -3,7 +3,13 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import type { Bootstrap, HostInfo, Readiness, SharedFolder } from "./lib/bridge";
+import type {
+  Bootstrap,
+  FileEntry,
+  HostInfo,
+  Readiness,
+  SharedFolder,
+} from "./lib/bridge";
 import {
   ADMIN_POLICY_URL,
   ATTACH_ERROR_COPY,
@@ -34,11 +40,13 @@ function deferred<T>() {
 }
 
 function bootstrap(overrides: Partial<Bootstrap> = {}): Bootstrap {
+  const tailscaleAvailable = overrides.tailscaleAvailable ?? false;
   return {
     startScreen: "welcome",
     folders: [],
     settings: { launchAtLogin: true, alertsEnabled: true },
-    tailscaleAvailable: false,
+    tailscaleAvailable,
+    tailscaleState: tailscaleAvailable ? "connected" : "missing",
     hostService: "stopped",
     hosts: [],
     ...overrides,
@@ -77,11 +85,22 @@ function callsTo(command: string) {
   return mockedInvoke.mock.calls.filter(([name]) => name === command);
 }
 
+function fileEntry(overrides: Partial<FileEntry> = {}) {
+  return {
+    name: "notes.md",
+    isDir: false,
+    size: 14 * 1024,
+    modified: "26 Dec, 11:08",
+    ...overrides,
+  };
+}
+
 function folder(overrides: Partial<SharedFolder> = {}): SharedFolder {
   return {
     sharedFolderId: "documents",
     name: "Documents",
     path: "/home/user/Documents",
+    available: true,
     ...overrides,
   };
 }
@@ -699,7 +718,7 @@ describe("Devices discovery, Other hosts, rail and port 47800 busy", () => {
     expect(screen.getByText("2 FOUND")).toBeInTheDocument();
     const onlineRow = screen.getByRole("listitem", { name: /Peer A/ });
     expect(within(onlineRow).getByText("Online")).toBeInTheDocument();
-    expect(within(onlineRow).getByRole("button", { name: "Open" })).toBeDisabled();
+    expect(within(onlineRow).getByRole("button", { name: "Open" })).toBeEnabled();
     const offlineRow = screen.getByRole("listitem", { name: /Peer B/ });
     expect(within(offlineRow).getByText("Offline")).toBeInTheDocument();
     expect(
@@ -854,5 +873,765 @@ describe("Devices discovery, Other hosts, rail and port 47800 busy", () => {
     ).toBeInTheDocument();
     expect(callsTo("attach_folder")).toHaveLength(1);
     expect(callsTo("ensure_host_service")).toHaveLength(1);
+  });
+});
+
+describe("Host local Shared Folder view (#22)", () => {
+  it("opens a Shared Folder from Home and lists its local contents and Links placeholder", async () => {
+    const user = userEvent.setup();
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [folder()],
+          tailscaleAvailable: true,
+          hostService: "running",
+        }),
+      list_host_folder: () => [
+        fileEntry({ name: "Inbox", isDir: true, size: null, modified: "28 Dec, 09:14" }),
+        fileEntry({ name: "Q3 report.pdf", size: 2516582, modified: "27 Dec, 16:42" }),
+        fileEntry({ name: "notes.md", size: 14336, modified: "26 Dec, 11:08" }),
+      ],
+    });
+    render(<App />);
+    const card = await screen.findByRole("article", { name: "Documents" });
+    await user.click(within(card).getByRole("button", { name: "Open" }));
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Documents" }),
+    ).toBeInTheDocument();
+    expect(callsTo("list_host_folder").at(-1)?.[1]).toEqual({ id: "documents" });
+    expect(await screen.findByText("Inbox")).toBeInTheDocument();
+    expect(screen.getByText("Q3 report.pdf")).toBeInTheDocument();
+    expect(screen.getByText("2.4 MB")).toBeInTheDocument();
+    expect(screen.getByText("14 KB")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Shared directly from this computer\. Changes here happen on disk\./),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("/home/user/Documents", { exact: false }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: /Links/ }));
+    expect(
+      screen.getByText("Share Links for this Shared Folder"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Download Links, Drop Links, Client Link Requests and the activity log are added in Slice 03.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Client link requests are off by default for every new Shared Folder.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Q3 report.pdf"),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Contents" }));
+    expect(await screen.findByText("Q3 report.pdf")).toBeInTheDocument();
+    expect(callsTo("list_host_folder")).toHaveLength(2);
+  });
+
+  it("shows an empty local folder state and the missing-share notice on Home", async () => {
+    const user = userEvent.setup();
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [folder({ available: false })],
+          tailscaleAvailable: true,
+        }),
+      list_host_folder: () => [],
+    });
+    render(<App />);
+    const card = await screen.findByRole("article", { name: "Documents" });
+    expect(within(card).getByText("Unavailable")).toBeInTheDocument();
+    expect(
+      within(card).getByText(
+        "This folder's Taildrive share is missing on the Host. It is not removed automatically.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(card).getByRole("button", { name: "Open" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Documents" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "This folder's Taildrive share is missing on the Host. It is not removed automatically.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("This folder is empty")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Add files on this computer, or upload them from a Client on your Tailnet.",
+      ),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Client browsing over Taildrive (#22)", () => {
+  const peerHost = () =>
+    hostInfo({
+      nodeId: "n-peer",
+      displayName: "Peer Host",
+      magicDnsName: "peer-host.example.ts.net",
+      online: true,
+    });
+
+  const clientBootstrap = (overrides: Partial<Bootstrap> = {}) =>
+    bootstrap({
+      startScreen: "home",
+      folders: [],
+      tailscaleAvailable: true,
+      hostService: "running",
+      hosts: [peerHost()],
+      ...overrides,
+    });
+
+  async function openPeerHost(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(
+      await screen.findByRole("button", { name: /Devices/ }),
+    );
+    const row = await screen.findByRole("listitem", { name: "Peer Host" });
+    await user.click(within(row).getByRole("button", { name: "Open" }));
+  }
+
+  it("lists Shared Folders on a Host, opens one, and browses nested folders with Up and crumbs", async () => {
+    const user = userEvent.setup();
+    const sharesDeferred = deferred<string[]>();
+    mockInvoke({
+      bootstrap: () => clientBootstrap(),
+      discover_hosts: () => [peerHost()],
+      client_list_shares: () => sharesDeferred.promise,
+      client_list_folder: (args) => {
+        const path = (args?.path as string[]) ?? [];
+        if (path.length === 0) {
+          return [
+            fileEntry({ name: "Inbox", isDir: true, size: null, modified: "28 Dec, 09:14" }),
+            fileEntry({ name: "notes.md", size: 14336, modified: "26 Dec, 11:08" }),
+            fileEntry({ name: "Q3 report.pdf", size: 2516582, modified: "27 Dec, 16:42" }),
+          ];
+        }
+        return [
+          fileEntry({ name: "draft.txt", size: 5, modified: "28 Dec, 10:02" }),
+        ];
+      },
+    });
+    render(<App />);
+    await openPeerHost(user);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Peer Host" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Loading Shared Folders…")).toBeInTheDocument();
+    expect(callsTo("client_list_shares").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+    });
+
+    sharesDeferred.resolve(["documents", "photos__2026_"]);
+    expect(await screen.findByText("Documents")).toBeInTheDocument();
+    expect(screen.getByText("Photos__2026_")).toBeInTheDocument();
+    expect(screen.getByText("Taildrive share: documents")).toBeInTheDocument();
+    expect(screen.getByText("2 ON THIS HOST")).toBeInTheDocument();
+
+    const openButtons = screen.getAllByRole("button", { name: "Open" });
+    await user.click(openButtons[0]);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Documents" }),
+    ).toBeInTheDocument();
+    expect(callsTo("client_list_folder").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+      share: "documents",
+      path: [],
+    });
+    expect(await screen.findByText("notes.md")).toBeInTheDocument();
+    expect(screen.getByText("Q3 report.pdf")).toBeInTheDocument();
+    expect(screen.getByText("14 KB")).toBeInTheDocument();
+    expect(screen.getByText("2.4 MB")).toBeInTheDocument();
+    expect(
+      screen.getByText("Select one or more files to upload to this folder."),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Inbox" }));
+    expect(await screen.findByText("draft.txt")).toBeInTheDocument();
+    expect(callsTo("client_list_folder").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+      share: "documents",
+      path: ["Inbox"],
+    });
+    expect(screen.getByText("5 B")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "↑ Up" }));
+    expect(await screen.findByText("Q3 report.pdf")).toBeInTheDocument();
+    expect(callsTo("client_list_folder").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+      share: "documents",
+      path: [],
+    });
+  });
+
+  it("shows loading, empty, and missing-share union states for Shared Folders", async () => {
+    const user = userEvent.setup();
+    let listSharesCalls = 0;
+    mockInvoke({
+      bootstrap: () => clientBootstrap(),
+      discover_hosts: () => [peerHost()],
+      client_list_shares: () => {
+        listSharesCalls += 1;
+        return listSharesCalls === 1 ? ["documents"] : [];
+      },
+      client_list_folder: () => [
+        fileEntry({ name: "notes.md" }),
+      ],
+    });
+    render(<App />);
+    await openPeerHost(user);
+    expect(await screen.findByText("Documents")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(
+      await screen.findByText(
+        "This folder's Taildrive share is missing on the Host. It is not removed automatically.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("Unavailable").length).toBeGreaterThan(0);
+    expect(screen.getByText("Documents")).toBeInTheDocument();
+    expect(screen.getByText("MISSING SHARE")).toBeInTheDocument();
+    expect(
+      screen.queryByText("This Host has no Shared Folders yet."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows the empty Host Shared Folders state", async () => {
+    const user = userEvent.setup();
+    mockInvoke({
+      bootstrap: () => clientBootstrap(),
+      discover_hosts: () => [peerHost()],
+      client_list_shares: () => [],
+    });
+    render(<App />);
+    await openPeerHost(user);
+    expect(
+      await screen.findByText("This Host has no Shared Folders yet."),
+    ).toBeInTheDocument();
+  });
+
+  it("shows Taildrive unreachable with Retry and recovers without any fallback", async () => {
+    const user = userEvent.setup();
+    let shareCalls = 0;
+    mockInvoke({
+      bootstrap: () => clientBootstrap(),
+      discover_hosts: () => [peerHost()],
+      client_list_shares: () => {
+        shareCalls += 1;
+        if (shareCalls === 1) {
+          throw { code: "unreachable", message: "connection refused" };
+        }
+        return ["documents"];
+      },
+      client_list_folder: () => [],
+    });
+    render(<App />);
+    await openPeerHost(user);
+
+    expect(
+      await screen.findByText("Taildrive is unreachable"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "TailCloud couldn't reach Taildrive on this Device. No fallback transport is used.",
+      ),
+    ).toBeInTheDocument();
+    expect(callsTo("client_list_folder")).toHaveLength(0);
+    expect(
+      screen.getByText("Shared folders can't be loaded"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Documents")).toBeInTheDocument();
+    expect(shareCalls).toBe(2);
+  });
+
+  it("shows the access-denied panel with policy hint, Retry, copy and admin actions", async () => {
+    const user = userEvent.setup();
+    let shareCalls = 0;
+    mockInvoke({
+      bootstrap: () => clientBootstrap(),
+      discover_hosts: () => [peerHost()],
+      client_list_shares: () => {
+        shareCalls += 1;
+        throw { code: "access_denied", message: "403" };
+      },
+      copy_text: () => undefined,
+      open_external: () => undefined,
+    });
+    render(<App />);
+    await openPeerHost(user);
+
+    const deniedAlert = await screen.findByRole("alert");
+    expect(deniedAlert).toHaveTextContent(
+      "Not permitted to read this Host's Shared Folders",
+    );
+    expect(deniedAlert).toHaveTextContent(
+      "This Device is not permitted to read the Host's Shared Folders. The Host Owner needs to add the member-only Tailnet policy grant shown in the Host's setup step, then save the policy.",
+    );
+    expect(screen.getByText("Policy grant required")).toBeInTheDocument();
+    const policyNote = screen.getByText((_content, element) => {
+      return (
+        element?.tagName === "P" &&
+        element.textContent ===
+          "This is a permission decision, not an empty folder and not a temporary connection problem. Ask the Host Owner to merge the member-only nodeAttrs and grants entries from the Host's guided setup step into the Tailnet policy file."
+      );
+    });
+    expect(policyNote).toBeInTheDocument();
+    expect(
+      screen.queryByText("This Host has no Shared Folders yet."),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(shareCalls).toBe(2));
+    expect(
+      await screen.findByText("Not permitted to read this Host's Shared Folders"),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: /View policy snippet/ }),
+    );
+    expect(screen.getByLabelText("Tailnet policy snippet").textContent).toBe(
+      POLICY_SNIPPET,
+    );
+    await user.click(screen.getByRole("button", { name: "Copy snippet" }));
+    expect(callsTo("copy_text").at(-1)?.[1]).toEqual({ text: POLICY_SNIPPET });
+    await user.click(
+      screen.getByRole("button", { name: "Open admin policy page" }),
+    );
+    expect(callsTo("open_external").at(-1)?.[1]).toEqual({
+      url: ADMIN_POLICY_URL,
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "← Back to Devices" }),
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Devices" }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the Host offline no-cache state for an offline Host and Retry re-discovers", async () => {
+    const user = userEvent.setup();
+    const now = Math.floor(Date.now() / 1000);
+    const offlineHost = hostInfo({
+      nodeId: "n-offline",
+      displayName: "dell-desktop",
+      magicDnsName: "dell-desktop.example.ts.net",
+      online: false,
+      lastSeen: now - 720,
+    });
+    mockInvoke({
+      bootstrap: () => clientBootstrap({ hosts: [offlineHost] }),
+      discover_hosts: () => [offlineHost],
+    });
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: /Devices/ }),
+    );
+    const row = await screen.findByRole("listitem", { name: "dell-desktop" });
+    await user.click(within(row).getByRole("button", { name: "Open" }));
+
+    expect(
+      await screen.findByText("dell-desktop is offline"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Last seen 12 minutes ago. Files aren't cached offline, so its Shared Folders can't be browsed right now.",
+      ),
+    ).toBeInTheDocument();
+    expect(callsTo("client_list_shares")).toHaveLength(0);
+
+    const before = callsTo("discover_hosts").length;
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(callsTo("discover_hosts").length).toBeGreaterThan(before),
+    );
+    expect(
+      await screen.findByText("dell-desktop is offline"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows Tailscale off on Client Devices with download only when missing, then recovers on Recheck", async () => {
+    const user = userEvent.setup();
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [],
+          tailscaleAvailable: false,
+          tailscaleState: "missing",
+        }),
+      discover_hosts: () => [],
+      check_tailscale: () => ({ available: true, state: "connected" }),
+      ensure_host_service: () => ({ state: "stopped" }),
+      open_external: () => undefined,
+    });
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: /Devices/ }),
+    );
+    expect(
+      await screen.findByText("Devices unavailable"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Start Tailscale to discover Hosts and reach their Shared Folders.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Tailscale is off. Start Tailscale to reach your Tailnet.",
+      ),
+    ).toBeInTheDocument();
+    const downloadButton = screen.getByRole("button", {
+      name: "Open tailscale.com/download",
+    });
+    await user.click(downloadButton);
+    expect(callsTo("open_external").at(-1)?.[1]).toEqual({
+      url: TAILSCALE_DOWNLOAD_URL,
+    });
+
+    const recheckButtons = screen.getAllByRole("button", { name: "Recheck" });
+    await user.click(recheckButtons[recheckButtons.length - 1]);
+    expect(await screen.findByText("No Hosts found")).toBeInTheDocument();
+    expect(screen.queryByText("Devices unavailable")).not.toBeInTheDocument();
+  });
+});
+
+describe("Client file browser actions and dialogs (#22)", () => {
+  const peerHost = () =>
+    hostInfo({
+      nodeId: "n-peer",
+      displayName: "Peer Host",
+      magicDnsName: "peer-host.example.ts.net",
+      online: true,
+    });
+
+  function mockClient(
+    handlers: Record<string, Handler>,
+    entries = [fileEntry({ name: "notes.md" })],
+  ) {
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [],
+          tailscaleAvailable: true,
+          hostService: "running",
+          hosts: [peerHost()],
+        }),
+      discover_hosts: () => [peerHost()],
+      client_list_shares: () => ["documents"],
+      client_list_folder: () => entries,
+      ...handlers,
+    });
+  }
+
+  async function openFolder(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(
+      await screen.findByRole("button", { name: /Devices/ }),
+    );
+    const row = await screen.findByRole("listitem", { name: "Peer Host" });
+    await user.click(within(row).getByRole("button", { name: "Open" }));
+    const openShare = await screen.findByRole("button", { name: "Open" });
+    await user.click(openShare);
+    await screen.findByText("notes.md");
+  }
+
+  it("shows the row menu copy and downloads via the OS default app command", async () => {
+    const user = userEvent.setup();
+    mockClient({
+      client_download_file: () => undefined,
+      client_list_folder: () => [
+        fileEntry({ name: "Inbox", isDir: true, size: null, modified: "28 Dec, 09:14" }),
+        fileEntry({ name: "notes.md" }),
+      ],
+    });
+    render(<App />);
+    await openFolder(user);
+
+    expect(
+      screen.getByText("Select one or more files to upload to this folder."),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Actions for notes.md" }),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: "Download / Open" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Opens with your system's default app. No in-app preview or editing.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Rename" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("menuitem", { name: "Download / Open" }),
+    );
+    expect(callsTo("client_download_file").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+      share: "documents",
+      path: [],
+      name: "notes.md",
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Actions for Inbox" }),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: "Download / Open" }),
+    ).toBeDisabled();
+  });
+
+  it("uploads multiple selected files, shows progress, and reports failed files", async () => {
+    const user = userEvent.setup();
+    const firstUpload = deferred<void>();
+    let uploadCalls = 0;
+    mockClient({
+      pick_upload_files: () => ["/tmp/a.txt", "/tmp/b.txt"],
+      client_upload_file: () => {
+        uploadCalls += 1;
+        if (uploadCalls === 1) return firstUpload.promise;
+        throw { code: "io_error", message: "failed" };
+      },
+    });
+    render(<App />);
+    await openFolder(user);
+
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    expect(
+      await screen.findByText("Uploading a.txt (1 of 2)…"),
+    ).toBeInTheDocument();
+    expect(callsTo("pick_upload_files")).toHaveLength(1);
+    expect(callsTo("client_upload_file").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+      share: "documents",
+      path: [],
+      localPath: "/tmp/a.txt",
+    });
+
+    firstUpload.resolve();
+    expect(
+      await screen.findByText("Couldn't upload b.txt. Try again."),
+    ).toBeInTheDocument();
+    expect(callsTo("client_upload_file")).toHaveLength(2);
+    expect(callsTo("client_upload_file").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+      share: "documents",
+      path: [],
+      localPath: "/tmp/b.txt",
+    });
+    expect(callsTo("client_list_folder").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("creates a folder from the New folder dialog after validating the name", async () => {
+    const user = userEvent.setup();
+    mockClient({
+      client_create_folder: () => undefined,
+    });
+    render(<App />);
+    await openFolder(user);
+
+    await user.click(screen.getByRole("button", { name: "New folder" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: "New folder" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText("Create a folder inside Documents on Peer Host."),
+    ).toBeInTheDocument();
+    const createButton = within(dialog).getByRole("button", { name: "Create" });
+    expect(createButton).toBeDisabled();
+
+    const input = within(dialog).getByLabelText("Folder name");
+    await user.type(input, "a/b");
+    expect(
+      within(dialog).getByText(/Names can't contain \/ or \\/),
+    ).toBeInTheDocument();
+    expect(createButton).toBeDisabled();
+
+    await user.clear(input);
+    await user.type(input, "Reports");
+    expect(createButton).toBeEnabled();
+    await user.click(createButton);
+
+    expect(callsTo("client_create_folder").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+      share: "documents",
+      path: [],
+      name: "Reports",
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(callsTo("client_list_folder").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("renames an item through the dialog and keeps the dialog open on conflict", async () => {
+    const user = userEvent.setup();
+    let renameCalls = 0;
+    mockClient({
+      client_rename_item: () => {
+        renameCalls += 1;
+        if (renameCalls === 1) {
+          throw { code: "conflict", message: "412" };
+        }
+        return undefined;
+      },
+    });
+    render(<App />);
+    await openFolder(user);
+
+    await user.click(
+      screen.getByRole("button", { name: "Actions for notes.md" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: "Rename notes.md" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "The file keeps its contents and stays in Documents.",
+      ),
+    ).toBeInTheDocument();
+    const saveButton = within(dialog).getByRole("button", { name: "Save" });
+    expect(saveButton).toBeDisabled();
+
+    const input = within(dialog).getByLabelText("New name");
+    expect(input).toHaveValue("notes.md");
+    await user.clear(input);
+    await user.type(input, "notes-v2.md");
+    expect(saveButton).toBeEnabled();
+    await user.click(saveButton);
+
+    expect(
+      await within(dialog).findByText(
+        "An item with that name already exists here.",
+      ),
+    ).toBeInTheDocument();
+    expect(callsTo("client_rename_item").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+      share: "documents",
+      path: [],
+      oldName: "notes.md",
+      newName: "notes-v2.md",
+    });
+
+    await user.click(saveButton);
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(renameCalls).toBe(2);
+    expect(callsTo("client_list_folder").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("deletes an item only after the destructive confirmation dialog", async () => {
+    const user = userEvent.setup();
+    mockClient({
+      client_delete_item: () => undefined,
+    });
+    render(<App />);
+    await openFolder(user);
+
+    await user.click(
+      screen.getByRole("button", { name: "Actions for notes.md" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    let dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: "Delete notes.md?" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "This permanently deletes the item from the Shared Folder. There is no trash or undo.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(callsTo("client_delete_item")).toHaveLength(0);
+
+    await user.click(
+      screen.getByRole("button", { name: "Actions for notes.md" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+    expect(callsTo("client_delete_item").at(-1)?.[1]).toEqual({
+      host: "peer-host.example.ts.net",
+      share: "documents",
+      path: [],
+      name: "notes.md",
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(callsTo("client_list_folder").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("shows the missing-share panel for not_found and returns to the Host", async () => {
+    const user = userEvent.setup();
+    mockClient(
+      {
+        client_list_folder: () => {
+          throw { code: "not_found", message: "404" };
+        },
+      },
+      [],
+    );
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: /Devices/ }),
+    );
+    const row = await screen.findByRole("listitem", { name: "Peer Host" });
+    await user.click(within(row).getByRole("button", { name: "Open" }));
+    await user.click(await screen.findByRole("button", { name: "Open" }));
+
+    expect(
+      await screen.findByText(
+        "This folder's Taildrive share is missing on the Host. It is not removed automatically.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "← Back to Peer Host" }),
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Peer Host" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Documents")).toBeInTheDocument();
+  });
+
+  it("shows the empty folder state with Upload and New folder actions", async () => {
+    const user = userEvent.setup();
+    mockClient({}, []);
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: /Devices/ }),
+    );
+    const row = await screen.findByRole("listitem", { name: "Peer Host" });
+    await user.click(within(row).getByRole("button", { name: "Open" }));
+    await user.click(await screen.findByRole("button", { name: "Open" }));
+
+    expect(await screen.findByText("This folder is empty")).toBeInTheDocument();
+    expect(
+      screen.getByText("Upload files or create a folder."),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Upload" }).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByRole("button", { name: "New folder" }).length).toBeGreaterThanOrEqual(2);
   });
 });

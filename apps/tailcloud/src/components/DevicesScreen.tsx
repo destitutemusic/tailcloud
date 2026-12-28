@@ -4,14 +4,46 @@ import { HostsList } from "./HostsList";
 interface DevicesScreenProps {
   hosts: HostInfo[];
   loading: boolean;
+  tailscaleAvailable: boolean;
   onRefresh: () => void;
+  onRecheckTailscale: () => void;
+  onOpenHost: (host: HostInfo) => void;
 }
 
-export function DevicesScreen({ hosts, loading, onRefresh }: DevicesScreenProps) {
+export function DevicesScreen({
+  hosts,
+  loading,
+  tailscaleAvailable,
+  onRefresh,
+  onRecheckTailscale,
+  onOpenHost,
+}: DevicesScreenProps) {
+  if (!tailscaleAvailable) {
+    return (
+      <div className="empty">
+        <div className="empty-title">Devices unavailable</div>
+        <div className="empty-body">
+          Start Tailscale to discover Hosts and reach their Shared Folders.
+        </div>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={onRecheckTailscale}
+        >
+          Recheck
+        </button>
+      </div>
+    );
+  }
+
   return (
     <>
       {loading ? (
-        <div className="status-line" role="status" style={{ marginTop: 0, marginBottom: 18 }}>
+        <div
+          className="status-line"
+          role="status"
+          style={{ marginTop: 0, marginBottom: 18 }}
+        >
           <span className="dot warn" />
           Looking for Hosts on your Tailnet…
         </div>
@@ -37,7 +69,7 @@ export function DevicesScreen({ hosts, loading, onRefresh }: DevicesScreenProps)
             <h2>Hosts on your Tailnet</h2>
             <span className="meta">{hosts.length} FOUND</span>
           </div>
-          <HostsList hosts={hosts} />
+          <HostsList hosts={hosts} onOpen={onOpenHost} />
         </section>
       ) : null}
 

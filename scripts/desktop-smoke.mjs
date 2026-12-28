@@ -59,7 +59,9 @@ if (args === "status --json") {
     Peer: peers
   }));
 } else if (args === "drive list") {
-  process.stdout.write("name    path    as\\n----    ----    --\\n");
+  const header = "name".padEnd(12) + "path".padEnd(28) + "as";
+  const row = "documents".padEnd(12) + "/home/user/Documents".padEnd(28) + "smoke@example.com";
+  process.stdout.write(header + "\\n" + row + "\\n");
 } else if (args.startsWith("whois --json")) {
   process.stdout.write(JSON.stringify({
     Node: { ID: 1, StableID: "n-smoke-caller", User: 1, Tags: null },

@@ -4,6 +4,14 @@ export interface SharedFolder {
   sharedFolderId: string;
   name: string;
   path: string;
+  available: boolean;
+}
+
+export interface FileEntry {
+  name: string;
+  isDir: boolean;
+  size: number | null;
+  modified: string | null;
 }
 
 export interface Settings {
@@ -30,6 +38,7 @@ export interface Bootstrap {
   folders: SharedFolder[];
   settings: Settings;
   tailscaleAvailable: boolean;
+  tailscaleState: "connected" | "missing" | "not_running" | "error";
   hostService: HostServiceState;
   hosts: HostInfo[];
 }
@@ -95,4 +104,50 @@ export const api = {
   copyText: (text: string) => invoke<void>("copy_text", { text }),
   requestQuit: () => invoke<QuitResponse>("request_quit"),
   confirmQuit: () => invoke<void>("confirm_quit"),
+  clientListShares: (host: string) =>
+    invoke<string[]>("client_list_shares", { host }),
+  clientListFolder: (host: string, share: string, path: string[]) =>
+    invoke<FileEntry[]>("client_list_folder", { host, share, path }),
+  clientDownloadFile: (
+    host: string,
+    share: string,
+    path: string[],
+    name: string,
+  ) => invoke<void>("client_download_file", { host, share, path, name }),
+  pickUploadFiles: () => invoke<string[]>("pick_upload_files"),
+  clientUploadFile: (
+    host: string,
+    share: string,
+    path: string[],
+    localPath: string,
+  ) =>
+    invoke<void>("client_upload_file", { host, share, path, localPath }),
+  clientCreateFolder: (
+    host: string,
+    share: string,
+    path: string[],
+    name: string,
+  ) => invoke<void>("client_create_folder", { host, share, path, name }),
+  clientRenameItem: (
+    host: string,
+    share: string,
+    path: string[],
+    oldName: string,
+    newName: string,
+  ) =>
+    invoke<void>("client_rename_item", {
+      host,
+      share,
+      path,
+      oldName,
+      newName,
+    }),
+  clientDeleteItem: (
+    host: string,
+    share: string,
+    path: string[],
+    name: string,
+  ) => invoke<void>("client_delete_item", { host, share, path, name }),
+  listHostFolder: (id: string) =>
+    invoke<FileEntry[]>("list_host_folder", { id }),
 };

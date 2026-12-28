@@ -66,3 +66,20 @@ pub fn epoch_from_rfc3339(timestamp: &str) -> Option<i64> {
         .ok()
         .map(|dt| dt.unix_timestamp())
 }
+
+/// Formats epoch seconds for file tables, e.g. `28 Dec, 09:14` (UTC).
+pub fn format_display_time(epoch_secs: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    match time::OffsetDateTime::from_unix_timestamp(epoch_secs) {
+        Ok(dt) => format!(
+            "{} {}, {:02}:{:02}",
+            dt.day(),
+            MONTHS[(dt.month() as usize).saturating_sub(1)],
+            dt.hour(),
+            dt.minute()
+        ),
+        Err(_) => format!("{epoch_secs}"),
+    }
+}

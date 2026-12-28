@@ -1,11 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AttachScreen } from "./components/AttachScreen";
+import { ClientFilesScreen, type UploadProgress } from "./components/ClientFilesScreen";
+import { ClientFoldersScreen } from "./components/ClientFoldersScreen";
+import { DeleteEntryDialog } from "./components/DeleteEntryDialog";
 import { DevicesScreen } from "./components/DevicesScreen";
 import { HomeScreen } from "./components/HomeScreen";
+import { HostFolderScreen } from "./components/HostFolderScreen";
+import { NewFolderDialog } from "./components/NewFolderDialog";
 import { PolicyStepScreen, type PolicyRequirement } from "./components/PolicyStepScreen";
 import { PortBusyScreen } from "./components/PortBusyScreen";
 import { QuitWarningDialog } from "./components/QuitWarningDialog";
 import { RemoveFolderDialog } from "./components/RemoveFolderDialog";
+import { RenameDialog } from "./components/RenameDialog";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { Shell, type HostSection } from "./components/Shell";
 import { TailscaleRequiredScreen } from "./components/TailscaleRequiredScreen";
@@ -13,6 +19,8 @@ import { WelcomeScreen } from "./components/WelcomeScreen";
 import {
   api,
   isCommandError,
+  type CommandError,
+  type FileEntry,
   type HostInfo,
   type QuitWarning,
   type Readiness,
@@ -27,6 +35,7 @@ import {
   REMOVE_ERROR_COPY,
   TAILSCALE_DOWNLOAD_URL,
 } from "./lib/constants";
+import { humanShareLabel } from "./lib/files";
 
 type Screen =
   | "loading"
@@ -37,7 +46,10 @@ type Screen =
   | "port-busy"
   | "home"
   | "devices"
-  | "settings";
+  | "settings"
+  | "host-folder"
+  | "client-folders"
+  | "client-files";
 
 type PolicyOrigin = "onboarding" | "home";
 
@@ -54,6 +66,46 @@ function policyFromReadiness(readiness: Readiness): PolicyRequirement {
   };
 }
 
+function hostKey(host: HostInfo): string {
+  return host.nodeId || host.magicDnsName || host.displayName;
+}
+
+function isSameHost(a: HostInfo, b: HostInfo): boolean {
+  if (a.nodeId && b.nodeId && a.nodeId === b.nodeId) return true;
+  return a.magicDnsName === b.magicDnsName;
+}
+
+const KNOWN_COMMAND_CODES = new Set([
+  "access_denied",
+  "not_found",
+  "unreachable",
+  "invalid_response",
+  "invalid_name",
+  "conflict",
+  "io_error",
+  "tailscale_unavailable",
+  "invalid_host",
+]);
+
+function toCommandError(error: unknown, fallbackCode: string): CommandError {
+  if (isCommandError(error)) return error;
+  if (typeof error === "string") {
+    if (KNOWN_COMMAND_CODES.has(error)) return { code: error, message: error };
+    return { code: fallbackCode, message: error };
+  }
+  if (error instanceof Error) {
+    return { code: fallbackCode, message: error.message };
+  }
+  return { code: fallbackCode, message: "" };
+}
+
+function hostConflictOr(error: unknown, fallback: string): string {
+  if (isCommandError(error) && error.code === "conflict") {
+    return "An item with that name already exists here.";
+  }
+  return fallback;
+}
+
 export default function App() {
   const [screen, setScreen] = useState<Screen>("loading");
   const [folders, setFolders] = useState<SharedFolder[]>([]);
@@ -67,7 +119,8 @@ export default function App() {
   const [portBusyFailed, setPortBusyFailed] = useState(false);
 
   const [tailscaleAvailable, setTailscaleAvailable] = useState(false);
-  const [tailscaleState, setTailscaleState] = useState("missing");
+  const [tailscaleState, setTailscaleState] =
+    useState<TailscaleCheck["state"]>("missing");
   const [checkingTailscale, setCheckingTailscale] = useState(false);
   const [tailscaleRecheckFailed, setTailscaleRecheckFailed] = useState(false);
 
@@ -90,13 +143,69 @@ export default function App() {
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [quitWarning, setQuitWarning] = useState<QuitWarning | null>(null);
 
-  const refreshHosts = async (showLoading: boolean) => {
+  // Host local Shared Folder view.
+  const [hostFolder, setHostFolder] = useState<SharedFolder | null>(null);
+  const [hostFolderTab, setHostFolderTab] = useState<"contents" | "links">(
+    "contents",
+  );
+  const [hostFolderEntries, setHostFolderEntries] = useState<FileEntry[]>([]);
+  const [hostFolderLoading, setHostFolderLoading] = useState(false);
+  const [hostFolderError, setHostFolderError] = useState<string | null>(null);
+  const hostFolderRequestRef = useRef(0);
+
+  // Client browsing over Taildrive.
+  const [selectedHost, setSelectedHost] = useState<HostInfo | null>(null);
+  const [clientShares, setClientShares] = useState<string[]>([]);
+  const [missingShares, setMissingShares] = useState<string[]>([]);
+  const [clientSharesLoading, setClientSharesLoading] = useState(false);
+  const [clientSharesError, setClientSharesError] = useState<CommandError | null>(
+    null,
+  );
+  const knownSharesRef = useRef<Record<string, string[]>>({});
+  const sharesRequestRef = useRef(0);
+
+  const [activeShare, setActiveShare] = useState<string | null>(null);
+  const [clientPath, setClientPath] = useState<string[]>([]);
+  const [clientEntries, setClientEntries] = useState<FileEntry[]>([]);
+  const [clientEntriesLoading, setClientEntriesLoading] = useState(false);
+  const [clientError, setClientError] = useState<CommandError | null>(null);
+  const [clientUpload, setClientUpload] = useState<UploadProgress | null>(null);
+  const [clientDownloadingName, setClientDownloadingName] = useState<
+    string | null
+  >(null);
+  const [clientActionError, setClientActionError] = useState<string | null>(
+    null,
+  );
+  const [clientUploadErrors, setClientUploadErrors] = useState<string[]>([]);
+  const folderRequestRef = useRef(0);
+
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderPending, setNewFolderPending] = useState(false);
+  const [newFolderError, setNewFolderError] = useState<string | null>(null);
+
+  const [renameTarget, setRenameTarget] = useState<FileEntry | null>(null);
+  const [renamePending, setRenamePending] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+
+  const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
+  const [deletePending, setDeletePending] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const activeHost = selectedHost
+    ? hosts.find((item) => isSameHost(item, selectedHost)) ?? selectedHost
+    : null;
+
+  const refreshHosts = async (
+    showLoading: boolean,
+  ): Promise<HostInfo[] | null> => {
     if (showLoading) setHostsLoading(true);
     try {
       const next = await api.discoverHosts();
       setHosts(next);
+      return next;
     } catch {
       // Keep the previous list if discovery could not run right now.
+      return null;
     } finally {
       if (showLoading) setHostsLoading(false);
     }
@@ -111,7 +220,7 @@ export default function App() {
         setFolders(data.folders);
         setSettings(data.settings);
         setTailscaleAvailable(data.tailscaleAvailable);
-        setTailscaleState(data.tailscaleAvailable ? "connected" : "missing");
+        setTailscaleState(data.tailscaleState);
         setHosts(data.hosts);
         setPortBusyFailed(false);
         if (data.hostService === "port_busy") {
@@ -394,6 +503,13 @@ export default function App() {
         (folder) => folder.sharedFolderId !== removeTarget.sharedFolderId,
       );
       setFolders(remaining);
+      if (
+        screen === "host-folder" &&
+        hostFolder?.sharedFolderId === removeTarget.sharedFolderId
+      ) {
+        setHostFolder(null);
+        setScreen("home");
+      }
       setRemoveTarget(null);
     } catch {
       setRemoveError(REMOVE_ERROR_COPY);
@@ -455,6 +571,354 @@ export default function App() {
     }
   };
 
+  // ---- Host local Shared Folder view ---------------------------------------------------------
+
+  const refreshHostFolder = async (folder: SharedFolder) => {
+    const requestId = ++hostFolderRequestRef.current;
+    setHostFolderLoading(true);
+    setHostFolderError(null);
+    try {
+      const entries = await api.listHostFolder(folder.sharedFolderId);
+      if (requestId !== hostFolderRequestRef.current) return;
+      setHostFolderEntries(entries);
+    } catch {
+      if (requestId !== hostFolderRequestRef.current) return;
+      setHostFolderError(
+        "The folder may have moved or is no longer readable on this computer.",
+      );
+    } finally {
+      if (requestId === hostFolderRequestRef.current) {
+        setHostFolderLoading(false);
+      }
+    }
+  };
+
+  const handleOpenFolder = (
+    folder: SharedFolder,
+    tab: "contents" | "links",
+  ) => {
+    setHostFolder(folder);
+    setHostFolderTab(tab);
+    setHostFolderEntries([]);
+    setHostFolderError(null);
+    setHostFolderLoading(false);
+    setScreen("host-folder");
+    if (tab === "contents") void refreshHostFolder(folder);
+  };
+
+  const handleHostFolderTabChange = (tab: "contents" | "links") => {
+    setHostFolderTab(tab);
+    if (tab === "contents" && hostFolder) void refreshHostFolder(hostFolder);
+  };
+
+  // ---- Client browsing over Taildrive --------------------------------------------------------
+
+  const loadClientShares = async (host: HostInfo, showLoading = true) => {
+    const requestId = ++sharesRequestRef.current;
+    if (!host.online) {
+      setClientSharesLoading(false);
+      setClientSharesError(null);
+      return;
+    }
+    if (showLoading) setClientSharesLoading(true);
+    setClientSharesError(null);
+    try {
+      const shares = await api.clientListShares(host.magicDnsName);
+      if (requestId !== sharesRequestRef.current) return;
+      const key = hostKey(host);
+      const known = Array.from(
+        new Set([...(knownSharesRef.current[key] ?? []), ...shares]),
+      );
+      knownSharesRef.current[key] = known;
+      setClientShares(shares);
+      setMissingShares(known.filter((share) => !shares.includes(share)));
+    } catch (error) {
+      if (requestId !== sharesRequestRef.current) return;
+      setClientSharesError(toCommandError(error, "unreachable"));
+    } finally {
+      if (requestId === sharesRequestRef.current) {
+        setClientSharesLoading(false);
+      }
+    }
+  };
+
+  const loadClientFolder = async (
+    host: HostInfo,
+    share: string,
+    path: string[],
+    showLoading = true,
+  ) => {
+    const requestId = ++folderRequestRef.current;
+    if (!host.online) {
+      setClientEntriesLoading(false);
+      setClientError(null);
+      return;
+    }
+    if (showLoading) setClientEntriesLoading(true);
+    setClientError(null);
+    try {
+      const entries = await api.clientListFolder(host.magicDnsName, share, path);
+      if (requestId !== folderRequestRef.current) return;
+      setClientEntries(entries);
+    } catch (error) {
+      if (requestId !== folderRequestRef.current) return;
+      setClientError(toCommandError(error, "unreachable"));
+    } finally {
+      if (requestId === folderRequestRef.current) {
+        setClientEntriesLoading(false);
+      }
+    }
+  };
+
+  const handleOpenHost = (host: HostInfo) => {
+    setSelectedHost(host);
+    setClientShares([]);
+    setMissingShares([]);
+    setClientSharesError(null);
+    setClientSharesLoading(false);
+    setActiveShare(null);
+    setClientPath([]);
+    setClientEntries([]);
+    setClientError(null);
+    setClientUpload(null);
+    setClientDownloadingName(null);
+    setClientActionError(null);
+    setClientUploadErrors([]);
+    setScreen("client-folders");
+    void loadClientShares(host, true);
+  };
+
+  const handleBackToDevices = () => {
+    setScreen("devices");
+    void refreshHosts(true);
+  };
+
+  const handleOpenClientShare = (share: string) => {
+    const host = activeHost;
+    if (!host) return;
+    setActiveShare(share);
+    setClientPath([]);
+    setClientEntries([]);
+    setClientError(null);
+    setClientUpload(null);
+    setClientDownloadingName(null);
+    setClientActionError(null);
+    setClientUploadErrors([]);
+    setScreen("client-files");
+    void loadClientFolder(host, share, [], true);
+  };
+
+  const handleBackToClientFolders = () => {
+    const host = activeHost;
+    setNewFolderOpen(false);
+    setNewFolderPending(false);
+    setNewFolderError(null);
+    setRenameTarget(null);
+    setRenamePending(false);
+    setRenameError(null);
+    setDeleteTarget(null);
+    setDeletePending(false);
+    setDeleteError(null);
+    setActiveShare(null);
+    setClientPath([]);
+    setClientEntries([]);
+    setClientError(null);
+    setClientUpload(null);
+    setClientDownloadingName(null);
+    setClientActionError(null);
+    setClientUploadErrors([]);
+    setScreen("client-folders");
+    if (host) void loadClientShares(host, false);
+  };
+
+  const handleOpenClientFolder = (entry: FileEntry) => {
+    const host = activeHost;
+    if (!host || !activeShare || !entry.isDir) return;
+    const nextPath = [...clientPath, entry.name];
+    setClientPath(nextPath);
+    setClientEntries([]);
+    setClientError(null);
+    setClientActionError(null);
+    setClientUploadErrors([]);
+    setClientDownloadingName(null);
+    void loadClientFolder(host, activeShare, nextPath, true);
+  };
+
+  const handleNavigateClientPath = (path: string[]) => {
+    const host = activeHost;
+    if (!host || !activeShare) return;
+    setClientPath(path);
+    setClientEntries([]);
+    setClientError(null);
+    setClientActionError(null);
+    setClientUploadErrors([]);
+    setClientDownloadingName(null);
+    void loadClientFolder(host, activeShare, path, true);
+  };
+
+  const handleClientRetry = async () => {
+    const current = activeHost;
+    if (!current) return;
+    if (!current.online) {
+      const next = await refreshHosts(false);
+      const updated = next?.find((item) => isSameHost(item, current));
+      if (!updated) return;
+      setSelectedHost(updated);
+      if (!updated.online) return;
+      if (screen === "client-files" && activeShare) {
+        void loadClientFolder(updated, activeShare, clientPath, true);
+      } else {
+        void loadClientShares(updated, true);
+      }
+      return;
+    }
+    if (screen === "client-files" && activeShare) {
+      void loadClientFolder(current, activeShare, clientPath, true);
+    } else {
+      void loadClientShares(current, true);
+    }
+  };
+
+  const handleClientUpload = async () => {
+    const host = activeHost;
+    if (
+      !host ||
+      !activeShare ||
+      !host.online ||
+      clientEntriesLoading ||
+      clientUpload !== null ||
+      clientDownloadingName !== null
+    ) {
+      return;
+    }
+    setClientActionError(null);
+    setClientUploadErrors([]);
+    let selected: string[];
+    try {
+      selected = await api.pickUploadFiles();
+    } catch {
+      setClientActionError("Couldn't open the file picker. Try again.");
+      return;
+    }
+    if (!selected || selected.length === 0) return;
+    const failures: string[] = [];
+    for (let index = 0; index < selected.length; index += 1) {
+      const localPath = selected[index];
+      const name = folderNameFromPath(localPath);
+      setClientUpload({ current: index + 1, total: selected.length, name });
+      try {
+        await api.clientUploadFile(
+          host.magicDnsName,
+          activeShare,
+          clientPath,
+          localPath,
+        );
+      } catch {
+        failures.push(`Couldn't upload ${name}. Try again.`);
+      }
+    }
+    setClientUpload(null);
+    setClientUploadErrors(failures);
+    void loadClientFolder(host, activeShare, clientPath, true);
+  };
+
+  const handleClientDownload = async (entry: FileEntry) => {
+    const host = activeHost;
+    if (
+      !host ||
+      !activeShare ||
+      entry.isDir ||
+      clientUpload !== null ||
+      clientDownloadingName !== null
+    ) {
+      return;
+    }
+    setClientActionError(null);
+    setClientDownloadingName(entry.name);
+    try {
+      await api.clientDownloadFile(
+        host.magicDnsName,
+        activeShare,
+        clientPath,
+        entry.name,
+      );
+    } catch {
+      setClientActionError(`Couldn't download ${entry.name}. Try again.`);
+    } finally {
+      setClientDownloadingName(null);
+    }
+  };
+
+  const openNewFolderDialog = () => {
+    setNewFolderError(null);
+    setNewFolderOpen(true);
+  };
+
+  const handleNewFolderConfirm = async (name: string) => {
+    const host = activeHost;
+    if (!host || !activeShare || newFolderPending) return;
+    setNewFolderPending(true);
+    setNewFolderError(null);
+    try {
+      await api.clientCreateFolder(host.magicDnsName, activeShare, clientPath, name);
+      setNewFolderOpen(false);
+      void loadClientFolder(host, activeShare, clientPath, true);
+    } catch (error) {
+      setNewFolderError(
+        hostConflictOr(error, "Couldn't create that folder. Try again."),
+      );
+    } finally {
+      setNewFolderPending(false);
+    }
+  };
+
+  const handleRenameConfirm = async (newName: string) => {
+    const host = activeHost;
+    const target = renameTarget;
+    if (!host || !activeShare || !target || renamePending) return;
+    setRenamePending(true);
+    setRenameError(null);
+    try {
+      await api.clientRenameItem(
+        host.magicDnsName,
+        activeShare,
+        clientPath,
+        target.name,
+        newName,
+      );
+      setRenameTarget(null);
+      void loadClientFolder(host, activeShare, clientPath, true);
+    } catch (error) {
+      setRenameError(
+        hostConflictOr(error, "Couldn't rename that item. Try again."),
+      );
+    } finally {
+      setRenamePending(false);
+    }
+  };
+
+  const handleDeleteConfirm = async () => {
+    const host = activeHost;
+    const target = deleteTarget;
+    if (!host || !activeShare || !target || deletePending) return;
+    setDeletePending(true);
+    setDeleteError(null);
+    try {
+      await api.clientDeleteItem(
+        host.magicDnsName,
+        activeShare,
+        clientPath,
+        target.name,
+      );
+      setDeleteTarget(null);
+      void loadClientFolder(host, activeShare, clientPath, true);
+    } catch {
+      setDeleteError("Couldn't delete that item. Try again.");
+    } finally {
+      setDeletePending(false);
+    }
+  };
+
   if (screen === "loading") {
     return <main className="onboard-screen" aria-busy="true" />;
   }
@@ -510,13 +974,30 @@ export default function App() {
     );
   }
 
+  const host = activeHost;
   const hostBusy = readinessBusy || attachingFolderName !== null;
+  const clientFilesBusy =
+    clientEntriesLoading ||
+    clientUpload !== null ||
+    clientDownloadingName !== null;
+  const clientFilesLocked =
+    !host || !activeShare || !host.online || clientError !== null;
+
   const section: HostSection =
-    screen === "devices" ? "devices" : screen === "settings" ? "settings" : "home";
-  const title =
-    screen === "devices" ? "Devices" : screen === "settings" ? "Settings" : "Home";
-  const headerActions =
-    screen === "devices" ? (
+    screen === "devices" ||
+    screen === "client-folders" ||
+    screen === "client-files"
+      ? "devices"
+      : screen === "settings"
+        ? "settings"
+        : "home";
+
+  let header: ReactNode = <h1 className="header-title">Home</h1>;
+  let headerActions: ReactNode = null;
+
+  if (screen === "devices") {
+    header = <h1 className="header-title">Devices</h1>;
+    headerActions = (
       <button
         type="button"
         className="btn btn-outline btn-sm"
@@ -525,7 +1006,123 @@ export default function App() {
       >
         Refresh
       </button>
-    ) : screen === "settings" ? null : (
+    );
+  } else if (screen === "settings") {
+    header = <h1 className="header-title">Settings</h1>;
+  } else if (screen === "host-folder" && hostFolder) {
+    header = (
+      <div className="header-breadcrumb">
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm crumb-back"
+          onClick={() => setScreen("home")}
+        >
+          ← Home
+        </button>
+        <span className="crumb-sep" aria-hidden="true">
+          /
+        </span>
+        <h1 className="header-title">{hostFolder.name}</h1>
+      </div>
+    );
+    headerActions = (
+      <>
+        <button
+          type="button"
+          className="btn btn-outline btn-sm"
+          onClick={() =>
+            handleHostFolderTabChange(
+              hostFolderTab === "contents" ? "links" : "contents",
+            )
+          }
+        >
+          {hostFolderTab === "contents" ? "Links" : "Contents"}
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          onClick={() => handleRemoveRequest(hostFolder)}
+        >
+          Remove folder
+        </button>
+      </>
+    );
+  } else if (screen === "client-folders" && host) {
+    header = (
+      <div className="header-breadcrumb">
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm crumb-back"
+          onClick={handleBackToDevices}
+        >
+          ← Devices
+        </button>
+        <span className="crumb-sep" aria-hidden="true">
+          /
+        </span>
+        <h1 className="header-title">{host.displayName}</h1>
+        <span className={`badge ${host.online ? "ok" : ""}`}>
+          {host.online ? "Online" : "Offline"}
+        </span>
+      </div>
+    );
+    headerActions = (
+      <button
+        type="button"
+        className="btn btn-outline btn-sm"
+        onClick={() => void handleClientRetry()}
+        disabled={clientSharesLoading}
+      >
+        Refresh
+      </button>
+    );
+  } else if (screen === "client-files" && host && activeShare) {
+    header = (
+      <div className="header-breadcrumb">
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm crumb-back"
+          onClick={handleBackToClientFolders}
+        >
+          ← {host.displayName}
+        </button>
+        <span className="crumb-sep" aria-hidden="true">
+          /
+        </span>
+        <h1 className="header-title">{humanShareLabel(activeShare)}</h1>
+      </div>
+    );
+    headerActions = (
+      <>
+        <button
+          type="button"
+          className="btn btn-outline btn-sm"
+          onClick={() => void handleClientUpload()}
+          disabled={clientFilesBusy || clientFilesLocked}
+        >
+          Upload
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          onClick={openNewFolderDialog}
+          disabled={clientFilesBusy || clientFilesLocked}
+        >
+          New folder
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          onClick={() => void handleClientRetry()}
+          disabled={clientFilesBusy}
+        >
+          Refresh
+        </button>
+      </>
+    );
+  } else if (screen === "home") {
+    header = <h1 className="header-title">Home</h1>;
+    headerActions = (
       <button
         type="button"
         className="btn btn-primary"
@@ -535,6 +1132,14 @@ export default function App() {
         Attach a folder
       </button>
     );
+  }
+
+  const dialogFolderName =
+    clientPath.length > 0
+      ? clientPath[clientPath.length - 1]
+      : activeShare
+        ? humanShareLabel(activeShare)
+        : "";
 
   return (
     <>
@@ -543,16 +1148,21 @@ export default function App() {
         folderCount={folders.length}
         hostCount={hosts.length}
         tailscaleAvailable={tailscaleAvailable}
+        tailscaleMissing={tailscaleState === "missing"}
+        onOpenDownload={handleOpenDownload}
         onNavigate={handleNavigate}
         onRecheckTailscale={handleHomeRecheckTailscale}
-        title={title}
+        header={header}
         actions={headerActions}
       >
         {screen === "devices" ? (
           <DevicesScreen
             hosts={hosts}
             loading={hostsLoading}
+            tailscaleAvailable={tailscaleAvailable}
             onRefresh={() => void refreshHosts(true)}
+            onRecheckTailscale={handleHomeRecheckTailscale}
+            onOpenHost={handleOpenHost}
           />
         ) : screen === "settings" ? (
           <SettingsScreen
@@ -563,12 +1173,67 @@ export default function App() {
             onToggleAlerts={handleToggleAlerts}
             onQuit={handleQuit}
           />
+        ) : screen === "host-folder" && hostFolder ? (
+          <HostFolderScreen
+            folder={hostFolder}
+            tab={hostFolderTab}
+            entries={hostFolderEntries}
+            loading={hostFolderLoading}
+            error={hostFolderError}
+            onTabChange={handleHostFolderTabChange}
+            onRetry={() => void refreshHostFolder(hostFolder)}
+          />
+        ) : screen === "client-folders" && host ? (
+          <ClientFoldersScreen
+            host={host}
+            shares={clientShares}
+            missingShares={missingShares}
+            loading={clientSharesLoading}
+            error={clientSharesError}
+            onRetry={() => void handleClientRetry()}
+            onBackToDevices={handleBackToDevices}
+            onOpenShare={handleOpenClientShare}
+            onCopySnippet={handleCopySnippet}
+            onOpenAdmin={handleOpenAdmin}
+          />
+        ) : screen === "client-files" && host && activeShare ? (
+          <ClientFilesScreen
+            host={host}
+            share={activeShare}
+            path={clientPath}
+            entries={clientEntries}
+            loading={clientEntriesLoading}
+            error={clientError}
+            upload={clientUpload}
+            downloadingName={clientDownloadingName}
+            actionError={clientActionError}
+            uploadErrors={clientUploadErrors}
+            onRetry={() => void handleClientRetry()}
+            onUpload={() => void handleClientUpload()}
+            onNewFolder={openNewFolderDialog}
+            onDownload={(entry) => void handleClientDownload(entry)}
+            onRename={(entry) => {
+              setRenameError(null);
+              setRenameTarget(entry);
+            }}
+            onDelete={(entry) => {
+              setDeleteError(null);
+              setDeleteTarget(entry);
+            }}
+            onOpenFolder={handleOpenClientFolder}
+            onNavigatePath={handleNavigateClientPath}
+            onBackToHost={handleBackToClientFolders}
+            onCopySnippet={handleCopySnippet}
+            onOpenAdmin={handleOpenAdmin}
+          />
         ) : (
           <HomeScreen
             folders={folders}
             hosts={hosts}
             onAttach={handleChooseFolder}
             onRemove={handleRemoveRequest}
+            onOpenFolder={handleOpenFolder}
+            onOpenHost={handleOpenHost}
             attachingFolderName={attachingFolderName}
             attachError={attachError}
             attachBusy={hostBusy}
@@ -596,6 +1261,54 @@ export default function App() {
           warning={quitWarning}
           onKeepRunning={() => setQuitWarning(null)}
           onQuitAnyway={handleQuitAnyway}
+        />
+      ) : null}
+
+      {newFolderOpen && host && activeShare ? (
+        <NewFolderDialog
+          folder={dialogFolderName}
+          host={host.displayName}
+          pending={newFolderPending}
+          error={newFolderError}
+          onCancel={() => {
+            if (!newFolderPending) {
+              setNewFolderOpen(false);
+              setNewFolderError(null);
+            }
+          }}
+          onConfirm={(name) => void handleNewFolderConfirm(name)}
+        />
+      ) : null}
+
+      {renameTarget && host && activeShare ? (
+        <RenameDialog
+          entryName={renameTarget.name}
+          isDir={renameTarget.isDir}
+          folder={dialogFolderName}
+          pending={renamePending}
+          error={renameError}
+          onCancel={() => {
+            if (!renamePending) {
+              setRenameTarget(null);
+              setRenameError(null);
+            }
+          }}
+          onConfirm={(name) => void handleRenameConfirm(name)}
+        />
+      ) : null}
+
+      {deleteTarget && host && activeShare ? (
+        <DeleteEntryDialog
+          entryName={deleteTarget.name}
+          pending={deletePending}
+          error={deleteError}
+          onCancel={() => {
+            if (!deletePending) {
+              setDeleteTarget(null);
+              setDeleteError(null);
+            }
+          }}
+          onConfirm={() => void handleDeleteConfirm()}
         />
       ) : null}
     </>

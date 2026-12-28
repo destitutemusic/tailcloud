@@ -1,30 +1,13 @@
 import type { HostInfo } from "../lib/bridge";
-
-function formatLastSeen(
-  lastSeen: number | null,
-  nowSeconds = Math.floor(Date.now() / 1000),
-): string {
-  if (lastSeen === null) return "unknown";
-  const diff = Math.max(0, nowSeconds - lastSeen);
-  if (diff < 60) return "just now";
-  if (diff < 3600) {
-    const minutes = Math.floor(diff / 60);
-    return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
-  }
-  if (diff < 86_400) {
-    const hours = Math.floor(diff / 3600);
-    return `${hours} hour${hours === 1 ? "" : "s"} ago`;
-  }
-  const days = Math.floor(diff / 86_400);
-  return `${days} day${days === 1 ? "" : "s"} ago`;
-}
+import { formatLastSeen } from "../lib/files";
 
 interface HostsListProps {
   hosts: HostInfo[];
+  onOpen?: (host: HostInfo) => void;
 }
 
 /** Discovered Host rows shared by Devices and Home's Other hosts section. */
-export function HostsList({ hosts }: HostsListProps) {
+export function HostsList({ hosts, onOpen }: HostsListProps) {
   return (
     <div className="host-rows" role="list">
       {hosts.map((host) =>
@@ -46,8 +29,8 @@ export function HostsList({ hosts }: HostsListProps) {
               <button
                 type="button"
                 className="btn btn-outline btn-sm"
-                disabled
-                title="Browsing arrives with the Taildrive client"
+                onClick={() => onOpen?.(host)}
+                disabled={!onOpen}
               >
                 Open
               </button>
@@ -70,7 +53,14 @@ export function HostsList({ hosts }: HostsListProps) {
               </div>
             </div>
             <div className="host-end">
-              <span className="badge">Unreachable</span>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => onOpen?.(host)}
+                disabled={!onOpen}
+              >
+                Open
+              </button>
             </div>
           </div>
         ),
