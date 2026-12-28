@@ -1,7 +1,7 @@
 # Design handoff — Slice 02 desktop Host and Client UI prototypes (finalized)
 
 Queue row: `qitem-20261228114710-82a882bfcf3948ea`
-Branch: `docs/slice-02-design` in worktree `/tmp/tailcloud-design` → PR to `main` (not merged).
+Branch: `docs/slice-02-design` in worktree `/tmp/tailcloud-design` → PR to `main`: https://github.com/destitutemusic/tailcloud/pull/32 (open, not merged).
 
 ## Files
 
