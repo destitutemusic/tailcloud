@@ -1,6 +1,6 @@
 # Security, privacy and threat model for v1
 
-The only internet-facing surface is the Funnel port running the link server; tailnet access rides Tailscale's WireGuard, with every request verified by LocalAPI `whois`. V1 defends against internet attackers who hold or guess a Share Link and against hostile Recipient uploads, treats tailnet members as trusted users while verifying them anyway, and trusts the Host OS and Tailscale itself. Out of scope: a compromised Host OS or malicious Tailscale/tailscaled, physical device access, a hostile tailnet admin, denial of service through Tailscale's relay or bandwidth limits, and malware scanning.
+The only internet-facing surface is the Funnel port running the link server. Tailnet file access rides Tailscale's WireGuard through Taildrive and is governed by Tailscale policy grants. The 47800 app service (hello marker, Link Requests, mobile announcements) authenticates tailnet callers with LocalAPI `whois`; public Share Links authenticate with unguessable link tokens and per-link password sessions. V1 defends against internet attackers who hold or guess a Share Link and against hostile Recipient uploads, treats tailnet members as trusted users while verifying them anyway, and trusts the Host OS and Tailscale itself. Out of scope: a compromised Host OS or malicious Tailscale/tailscaled, physical device access, a hostile tailnet admin, denial of service through Tailscale's relay or bandwidth limits, and malware scanning.
 
 ## Consequences
 
@@ -16,7 +16,7 @@ The only internet-facing surface is the Funnel port running the link server; tai
 **Tailnet and local boundaries**
 
 - File service binds only the Tailscale IP on port 47800; link server binds only `127.0.0.1`; nothing on the LAN; TLS for public traffic is Tailscale's, never plaintext to the internet.
-- Every request is authorised by `whois` on the TCP source; headers are never trusted as identity.
+- Every 47800 route except the unauthenticated `/tailcloud/v1/hello` marker is authorised by `whois` on the TCP source (member devices only; shared-in guests and tagged devices rejected); client-supplied headers are never trusted as identity. Taildrive file access follows Tailscale policy grants (`autogroup:member` -> `autogroup:self` in the guided snippet). The public link server authenticates with link tokens/password sessions; it uses only the trusted `X-Forwarded-For` written by the local `tailscaled` proxy, for rate limiting and logs, never as identity.
 
 **Privacy**
 

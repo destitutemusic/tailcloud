@@ -34,7 +34,7 @@ Settings defaults: **launch at login on**; closing the window keeps TailCloud in
 ## 2. Host — day to day
 
 - **Shared Folders**: add (attach) or remove a folder; removing runs `tailscale drive unshare`. Each folder shows: the folder content, its **Links** tab, and folder settings.
-- **Folder settings (link requests)**: Client link requests on/off (off by default; when enabled: Download only, maximum expiry 7 days, password required off); which kinds allowed (Download and/or Drop); maximum expiry Clients may choose; whether a password is required.
+- **Folder settings (link requests)**: Client link requests on/off (off by default; when enabled, defaults are Download only, maximum expiry 7 days, password not required); which kinds allowed (Download and/or Drop); maximum expiry Clients may choose; whether a password is required.
 - **Links tab** (Host Owner only): every Share Link — label, target, permission, expiry, status, last activity — and actions: copy, edit label/expiry/password, view log, revoke. Client link requests land here.
 - **Link detail / log**: timestamp, event (creation, password/expiry changes, revocation, download, upload), file/folder name, size, completion and Recipient IP from trusted `X-Forwarded-For`; tailnet Link Request logs attribute callers by Tailscale `LoginName`. Logs persist across revocation/expiry until cleared or the link is deleted. Alerts: desktop notification when a request is granted and on every link use (switchable off).
 - **Settings**: launch at login, alerts on/off, auto-update on/off.
