@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TailCloud — Slice 03 UI prototype</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&family=Newsreader:ital,wght@1,400;1,500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --paper:#F4F1EA; --surface:#FBF9F4; --ink:#16211F; --muted:#5C6763;
+  --line:#D9D4C7; --signal:#D9532F; --ok:#2E6B5E; --warn:#B4691E; --danger:#B53A2B;
+  --stage:#1C2421; --stage-line:#2C3733;
+  --sans:'Archivo',sans-serif; --mono:'IBM Plex Mono',monospace; --serif:'Newsreader',serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:var(--stage);
+  background-image:linear-gradient(var(--stage-line) 1px,transparent 1px),linear-gradient(90deg,var(--stage-line) 1px,transparent 1px);
+  background-size:32px 32px;
+  color:var(--paper); font-family:var(--sans); min-height:100vh; padding:20px 20px 40px;
+}
+.studio{max-width:1040px;margin:0 auto}
+.studio-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.studio-title{font-family:var(--mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--paper);opacity:.9}
+.studio-title b{color:var(--signal);font-weight:500}
+.studio-controls{display:flex;align-items:center;gap:6px;margin-left:auto}
+.studio-bar select{
+  background:#111917;color:var(--paper);border:1px solid #3C4944;border-radius:4px;
+  font-family:var(--mono);font-size:12px;padding:8px 10px;min-width:300px;cursor:pointer;
+}
+.studio-bar button{
+  background:#111917;color:var(--paper);border:1px solid #3C4944;border-radius:4px;
+  font-family:var(--mono);font-size:12px;padding:8px 11px;cursor:pointer;
+}
+.studio-bar button:hover,.studio-bar select:hover{border-color:var(--signal)}
+.studio-bar button:disabled{opacity:.35;cursor:default}
+
+.window{
+  background:var(--paper);color:var(--ink);border:1px solid #0D1311;border-radius:12px;
+  overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.42);
+  min-height:620px;display:flex;flex-direction:column;
+}
+.titlebar{
+  height:38px;flex:none;background:#EAE6DC;border-bottom:1px solid var(--line);
+  display:flex;align-items:center;gap:10px;padding:0 14px;font-family:var(--mono);font-size:11px;color:var(--muted);
+}
+.dots{display:flex;gap:5px}.dots i{width:8px;height:8px;border:1px solid #A8A395;border-radius:50%;display:block}
+.titlebar .tb-name{color:var(--ink);letter-spacing:.04em}
+.titlebar .tb-status{margin-left:auto;display:flex;align-items:center;gap:7px}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:var(--ok)}
+.dot.off{background:#9A9F9B}.dot.warn{background:var(--warn)}.dot.bad{background:var(--danger)}
+.app{position:relative;flex:1;display:flex;min-height:582px}
+
+/* desktop shell */
+.rail{
+  width:216px;flex:none;background:#EDE9DF;border-right:1px solid var(--line);
+  display:flex;flex-direction:column;padding:18px 14px 14px;
+}
+.brand{display:flex;align-items:center;gap:9px;margin-bottom:24px}
+.brand-mark{width:14px;height:14px;background:var(--signal);display:block;flex:none}
+.brand-name{font-weight:700;font-size:17px;letter-spacing:-.02em}
+.rail-label{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 8px 8px}
+.rail-item{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:4px;font-size:13px;font-weight:500;color:var(--muted);cursor:pointer;margin-bottom:2px}
+.rail-item:hover{background:#E4DFD3;color:var(--ink)}
+.rail-item.active{background:var(--surface);color:var(--ink);box-shadow:inset 2px 0 0 var(--signal)}
+.rail-item .count{margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)}
+.rail-foot{margin-top:auto;border-top:1px solid var(--line);padding-top:12px;font-family:var(--mono);font-size:10px;color:var(--muted);line-height:1.6}
+.rail-foot .status{display:flex;align-items:center;gap:7px;color:var(--ink);font-size:11px;margin-bottom:6px}
+.main{flex:1;display:flex;flex-direction:column;min-width:0;position:relative;background:var(--paper)}
+.header{height:56px;flex:none;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;padding:0 24px;background:var(--surface)}
+.crumb{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
+.crumb .sep{opacity:.45}
+.crumb strong{color:var(--ink);font-size:15px;font-weight:600}
+.header-actions{margin-left:auto;display:flex;gap:8px;align-items:center}
+.content{padding:24px;flex:1;overflow:auto}
+
+/* banners */
+.banner{display:flex;align-items:center;gap:12px;padding:11px 24px;min-height:44px;border-bottom:1px solid var(--line);background:var(--surface);border-left:3px solid var(--warn);font-size:13px}
+.banner.bad{border-left-color:var(--danger)}
+.banner.ok{border-left-color:var(--ok)}
+.banner .b-msg{flex:1}
+.banner .b-tag{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+
+/* typography */
+h1,h2,h3,p{margin:0}
+.page-title{font-size:24px;font-weight:600;letter-spacing:-.02em;margin-bottom:4px}
+.page-sub{font-size:13px;color:var(--muted)}
+.sect-head{display:flex;align-items:center;gap:10px;margin:0 0 12px}
+.sect-head h2{font-size:16px;font-weight:600;letter-spacing:-.01em}
+.sect-head .meta{font-family:var(--mono);font-size:11px;color:var(--muted)}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted)}
+.note-line{font-family:var(--mono);font-size:11px;color:var(--muted);line-height:1.6}
+.eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--signal);margin-bottom:18px}
+
+/* buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:36px;padding:0 14px;border-radius:4px;font-family:var(--sans);font-size:13px;font-weight:600;cursor:pointer;border:1px solid transparent;white-space:nowrap}
+.btn-primary{background:var(--signal);color:#FFF9F4;border-color:var(--signal)}
+.btn-primary:hover{background:#C24625}
+.btn-outline{background:var(--surface);color:var(--ink);border-color:var(--ink)}
+.btn-outline:hover{background:#EFEAE0}
+.btn-danger{background:var(--danger);color:#FFF9F4;border-color:var(--danger)}
+.btn-danger:hover{background:#9C2F22}
+.btn-ghost{background:transparent;color:var(--ink);padding:0 8px}
+.btn-ghost:hover{background:#E8E3D7}
+.btn:disabled{background:#E7E2D7;color:#9A9F9B;border-color:var(--line);cursor:not-allowed}
+.btn-sm{height:30px;padding:0 10px;font-size:12px}
+.btn:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+a{color:var(--signal);text-decoration:underline;text-underline-offset:2px}
+
+/* badges */
+.badge{display:inline-flex;align-items:center;gap:5px;font-family:var(--mono);font-size:10px;letter-spacing:.06em;text-transform:uppercase;padding:3px 7px;border:1px solid var(--line);border-radius:3px;color:var(--muted);background:var(--surface)}
+.badge.ok{color:var(--ok);border-color:#A9C4BC;background:#EDF4F1}
+.badge.warn{color:var(--warn);border-color:#DCC3A0;background:#FBF3E8}
+.badge.bad{color:var(--danger);border-color:#E0B3AD;background:#FBF0EE}
+.badge.later{color:var(--signal);border-color:#E7B6A6;background:#FDF1EC}
+
+/* cards and rows */
+.card{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:16px}
+.card + .card{margin-top:12px}
+.card-title{font-size:17px;font-weight:600;letter-spacing:-.01em}
+.card-path{font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:4px;word-break:break-all}
+.section-block{margin-bottom:28px}
+.empty{border:1px dashed var(--line);border-radius:8px;padding:26px 22px;background:rgba(251,249,244,.6)}
+.empty-title{font-size:15px;font-weight:600;margin-bottom:6px}
+.empty-body{font-size:13px;color:var(--muted);line-height:1.55;max-width:460px}
+.empty .btn{margin-top:14px}
+.rows{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface)}
+.row{display:flex;align-items:center;gap:12px;min-height:46px;padding:8px 14px;border-bottom:1px solid var(--line);font-size:13px}
+.row:last-child{border-bottom:none}
+.row.click{cursor:pointer}.row.click:hover{background:#F1EDE3}
+.row .r-main{flex:1;min-width:0}
+.row .r-title{font-weight:600;display:flex;align-items:center;gap:8px}
+.row .r-sub{font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:2px}
+.row .r-end{display:flex;align-items:center;gap:8px;margin-left:auto}
+
+/* table */
+table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow:hidden;font-size:13px}
+th{text-align:left;font-family:var(--mono);font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);font-weight:500;padding:10px 14px;border-bottom:1px solid var(--line);background:#F0ECE2}
+th.num,td.num{text-align:right;font-family:var(--mono);font-size:11px;white-space:nowrap}
+td{padding:0 14px;height:44px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:#F3EFE5}
+.tname{display:flex;align-items:center;gap:9px;font-weight:500}
+
+/* tabs */
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:18px}
+.tab{padding:9px 14px;font-size:13px;font-weight:600;color:var(--muted);border-bottom:2px solid transparent;cursor:pointer;display:flex;align-items:center;gap:8px}
+.tab.active{color:var(--ink);border-bottom-color:var(--signal)}
+
+/* dialog / sheet */
+.scrim{position:absolute;inset:0;background:rgba(22,33,31,.42);display:flex;align-items:center;justify-content:center;z-index:5;padding:20px}
+.dialog{width:460px;max-width:100%;background:var(--surface);border:1px solid var(--ink);border-left:3px solid var(--signal);border-radius:8px;padding:20px;box-shadow:0 18px 44px rgba(0,0,0,.22)}
+.dialog.danger{border-left-color:var(--danger)}
+.dialog.narrow{width:420px}
+.dialog h2{font-size:18px;font-weight:600;letter-spacing:-.015em;margin-bottom:6px}
+.dialog p{font-size:13px;line-height:1.6;color:var(--muted)}
+.dialog .d-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:22px}
+.field-label{font-size:12px;font-weight:600;margin:16px 0 6px}
+.field{height:36px;border:1px solid var(--line);background:var(--paper);border-radius:4px;padding:0 12px;font-family:var(--mono);font-size:12px;color:var(--ink);display:flex;align-items:center;cursor:text}
+.field.readonly{background:var(--surface);border-color:var(--ink);cursor:default;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.field.placeholder{color:#969B95}
+.field.code{height:auto;min-height:36px;padding:8px 12px;line-height:1.55;white-space:normal;flex:1;word-break:break-all}
+.radio-row{display:flex;gap:8px;flex-wrap:wrap}
+.radio{padding:7px 11px;border:1px solid var(--line);border-radius:4px;font-size:12px;font-weight:600;background:var(--paper);color:var(--muted)}
+.radio.sel{border-color:var(--signal);color:var(--ink);background:#FDF1EC;box-shadow:inset 0 0 0 1px var(--signal)}
+.radio.def::after{content:" · DEFAULT";font-family:var(--mono);font-size:9px;color:var(--signal)}
+.callout{display:flex;gap:10px;padding:11px 13px;border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:4px;background:var(--paper);font-size:12px;line-height:1.55;color:var(--muted);margin-top:18px}
+.callout strong{color:var(--ink)}
+.status-line{font-family:var(--mono);font-size:11px;color:var(--warn);margin-top:14px;display:flex;align-items:center;gap:8px}
+.error-line{font-family:var(--mono);font-size:11px;color:var(--danger);margin-top:12px}
+.copied{font-family:var(--mono);font-size:11px;color:var(--ok);margin-top:8px;min-height:16px}
+.choice{display:flex;align-items:center;gap:14px;padding:14px;border:1px solid var(--line);border-radius:8px;background:var(--surface);margin-bottom:10px}
+.choice .c-body{flex:1}
+.choice .c-title{font-size:14px;font-weight:600;display:flex;align-items:center;gap:8px}
+.choice .c-sub{font-size:12px;color:var(--muted);margin-top:4px;line-height:1.5}
+.snippet{background:#16211F;color:#E9E5DA;border-radius:6px;padding:14px 16px;font-family:var(--mono);font-size:11.5px;line-height:1.65;border-left:3px solid var(--signal);margin:14px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+
+/* onboarding-like centred form */
+.centred{max-width:620px;margin:0 auto;padding:36px 24px}
+.centred h1{font-size:24px;font-weight:600;letter-spacing:-.02em;margin-bottom:10px}
+.centred .lead{font-size:14px;color:var(--muted);line-height:1.65;margin-bottom:22px}
+.code-field{display:flex;align-items:center;gap:10px;margin:14px 0}
+
+/* recipient web page — inline CSS only, system fonts (CSP self) */
+.web-page{
+  flex:1;background:var(--paper);padding:40px 24px;
+  font-family:system-ui,-apple-system,sans-serif;color:var(--ink);
+}
+.web-inner{max-width:560px;margin:0 auto}
+.web-brand{padding-bottom:18px;border-bottom:2px solid var(--ink);margin-bottom:36px;display:flex;align-items:center;gap:9px;font-weight:700;font-size:16px;letter-spacing:-.02em}
+.web-brand i{width:12px;height:12px;background:var(--signal);display:block}
+.web-inner h1{font-size:24px;font-weight:600;letter-spacing:-.02em;margin-bottom:8px;line-height:1.25}
+.web-sub{font-size:13px;color:var(--muted);margin-bottom:26px;font-family:ui-monospace,monospace}
+.web-btn{display:inline-flex;align-items:center;justify-content:center;height:38px;padding:0 18px;border-radius:4px;background:var(--signal);color:#FFF9F4;font-size:14px;font-weight:600;border:none;cursor:pointer;font-family:system-ui,sans-serif}
+.web-btn:hover{background:#C24625}
+.web-list{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface);margin-bottom:24px}
+.web-row{display:flex;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);font-size:13px}
+.web-row:last-child{border-bottom:none}
+.web-row .w-name{flex:1;font-weight:500;word-break:break-all}
+.web-row .w-size{font-family:ui-monospace,monospace;font-size:11px;color:var(--muted)}
+.web-row a{font-size:12px;font-weight:600}
+.web-foot{margin-top:34px;padding-top:16px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);line-height:1.6}
+.web-alert{border:1px solid var(--line);border-left:3px solid var(--danger);background:var(--surface);border-radius:4px;padding:14px 16px;font-size:13px;color:var(--ink);line-height:1.6;margin-bottom:18px}
+.progress{height:6px;background:#E5E0D4;border-radius:3px;overflow:hidden;margin-top:6px}
+.progress i{display:block;height:100%;background:var(--ok)}
+.placeholder-panel{border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:28px;text-align:center}
+.placeholder-panel h3{font-size:16px;font-weight:600;margin-bottom:8px}
+.placeholder-panel p{font-size:13px;color:var(--muted);line-height:1.6;max-width:420px;margin:0 auto 14px}
+
+/* studio note */
+.note{max-width:1040px;margin:14px auto 0;display:flex;gap:14px;align-items:baseline;font-family:var(--mono);font-size:11px;color:#A8B5AF;line-height:1.6}
+.note b{color:var(--signal);font-weight:500;white-space:nowrap}
+@media (max-width:720px){
+  body{padding:12px}
+  .rail{width:170px}
+  .studio-bar select{min-width:200px}
+}
+</style>
+</head>
+<body>
+<div class="studio">
+  <div class="studio-bar">
+    <div class="studio-title"><b>TailCloud</b> &nbsp;/&nbsp; Slice 03 UI prototype</div>
+    <div class="studio-controls">
+      <button id="prev" type="button" aria-label="Previous screen">←</button>
+      <select id="screen-select" aria-label="Choose prototype screen"></select>
+      <button id="next" type="button" aria-label="Next screen">→</button>
+    </div>
+  </div>
+  <div class="window">
+    <div class="titlebar"><span class="dots"><i></i><i></i><i></i></span><span class="tb-name" id="tb-name">tailcloud</span><span class="tb-status" id="tb-status"></span></div>
+    <div class="app" id="app"></div>
+  </div>
+  <div class="note"><b id="note-tag"></b><span id="note-text"></span></div>
+</div>
+
+<script>
+const I = {
+  folder: '<svg class="ico" width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 5.5h5l1.5 1.8h8.5v7.2H2.5z"/></svg>',
+  file: '<svg class="ico" width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 2.5h6.5l3.5 3.5v11.5H5z"/><path d="M11.5 2.5v3.5h3.5"/></svg>',
+  alert: '<svg class="ico" width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 2.5L18 17H2z"/><path d="M10 8v4M10 14.5v.3"/></svg>'
+};
+const FUNNEL_CMD = 'tailscale funnel --bg --https=<chosen-port> http://127.0.0.1:<link-port>';
+const FUNNEL_CMD_HTML = FUNNEL_CMD.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const SAMPLE_URL = 'https://omarchy.destitutemusic.ts.net:10000/s/k7Qp2vRm9Xw4pL2q';
+const G = (id, label='Go', cls='btn btn-outline btn-sm') => `<button type="button" class="${cls}" data-go="${id}">${label}</button>`;
+const COPY = (value, label='Copy', cls='btn btn-outline btn-sm') => `<button type="button" class="${cls}" data-copy="${value}">${label}</button>`;
+
+function shell({section='', breadcrumb='', title='', actions='', banner='', body='', status='Tailscale connected', dot=''}){
+  return `<aside class="rail">
+      <div class="brand"><span class="brand-mark"></span><span class="brand-name">TailCloud</span></div>
+      <div class="rail-label">This Host</div>
+      <div class="rail-item" data-go="links-empty">${I.folder} Shared folders <span class="count">2</span></div>
+      <div class="rail-item" style="opacity:.65;cursor:default">⚙ Settings</div>
+      <div class="rail-label" style="margin-top:20px">Tailnet</div>
+      <div class="rail-item" style="opacity:.65;cursor:default">◫ Devices</div>
+      <div class="rail-foot"><div class="status"><span class="dot ${dot}"></span>${status}</div>
+        <div>Closing the window keeps TailCloud in the tray.</div></div>
+    </aside>
+    <div class="main">
+      <div class="header"><div class="crumb">${breadcrumb||`<strong>${title}</strong>`}</div><div class="header-actions">${actions}</div></div>
+      ${banner}
+      <div class="content">${body}</div>
+    </div>`;
+}
+function folderView({tab='contents', body='', actions='', banner=''}){
+  return shell({
+    breadcrumb:`${G('contents-share-menu','← Home','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>Documents</strong>`,
+    actions,
+    banner,
+    body:`<div class="tabs"><div class="tab ${tab==='contents'?'active':''}" data-go="contents-share-menu">Contents</div>
+            <div class="tab ${tab==='links'?'active':''}" data-go="links-list">Links <span class="badge">2</span></div></div>${body}`
+  });
+}
+function dialog({title, sub='', body, actions, danger=false, narrow=false}){
+  return `<div class="scrim"><div class="dialog ${danger?'danger':''} ${narrow?'narrow':''}">
+    <h2>${title}</h2>${sub?`<p>${sub}</p>`:''}${body}
+    <div class="d-actions">${actions}</div>
+  </div></div>`;
+}
+function web({url=SAMPLE_URL, inner}){
+  document.getElementById('tb-name').textContent = url;
+  return `<div class="web-page"><div class="web-inner">
+      <div class="web-brand"><i></i>TailCloud</div>
+      ${inner}
+    </div></div>`;
+}
+const TS_OFF = `<div class="banner bad"><span class="b-tag">Tailscale off</span><span class="b-msg">Tailscale is off. Start Tailscale to reach your Tailnet and create Share Links.</span>${G('funnel-approval','Recheck')}</div>`;
+const HOST_OFF = `<div class="banner bad"><span class="b-tag">Host offline</span><span class="b-msg">This Host is offline. A Share Link won't work until TailCloud and Tailscale are running.</span>${G('share-sheet','Recheck')}</div>`;
+
+const SCREENS = {
+  // ── 1 · SHARE SHEET (#23) ──────────────────────────────────────────────────
+  'contents-share-menu': {group:'1 · #23 Share sheet', label:'Contents → Share', role:'Host', status:'Tailscale connected',
+    note:'Entry point from a Shared Folder Contents row. Download Link is #23; Drop Link (#25) and Request a link (#27) are reserved.',
+    html: folderView({tab:'contents',
+      actions:`${G('links-list','Links','btn btn-outline btn-sm')}`,
+      body:`<table><thead><tr><th>Name</th><th class="num">Size</th><th class="num">Modified</th><th></th></tr></thead>
+          <tbody><tr><td><span class="tname">${I.file}Q3 report.pdf</span></td><td class="num">2.4 MB</td><td class="num">27 Dec, 16:42</td><td class="num">${G('share-sheet','Share','btn btn-primary btn-sm')}</td></tr>
+          <tr><td><span class="tname">${I.folder}Inbox</span></td><td class="num">—</td><td class="num">28 Dec, 09:14</td><td class="num">${G('share-sheet','Share','btn btn-primary btn-sm')}</td></tr>
+          <tr><td><span class="tname">${I.file}notes.md</span></td><td class="num">14 KB</td><td class="num">26 Dec, 11:08</td><td class="num">${G('share-sheet','Share','btn btn-primary btn-sm')}</td></tr></tbody></table>
+          <p class="note-line" style="margin-top:12px">Selected: Q3 report.pdf · Documents · Share opens below.</p>`}) +
+      dialog({danger:false, narrow:true, title:'Share Q3 report.pdf',
+        sub:'Choose what people outside your Tailnet can do with this item.',
+        body:`<div class="choice"><div class="c-body"><div class="c-title">Download Link <span class="badge ok">#23</span></div>
+              <div class="c-sub">Recipients can download this file or folder.</div></div>
+              ${G('share-sheet','Download Link','btn btn-primary btn-sm')}</div>
+            <div class="choice"><div class="c-body"><div class="c-title">Drop Link <span class="badge later">Later · #25</span></div>
+              <div class="c-sub">Recipients can upload files into a folder without seeing its contents.</div></div>
+              <button class="btn btn-outline btn-sm" disabled>Drop Link</button></div>
+            <p class="note-line">Request a link is available to Clients when the Host Owner enables Link Requests (Later · #27).</p>`,
+        actions:`${G('contents-share-menu','Cancel','btn btn-outline')}`})},
+
+  'share-sheet': {group:'1 · #23 Share sheet', label:'Create Download Link form', role:'Host', status:'Tailscale connected',
+    note:'Fields: optional label, expiry (1/7/30 days or Never, default 7 days), online-only warning, Create link / Cancel. Password belongs to #24.',
+    html: folderView({tab:'contents',
+      body:`<div class="empty" style="opacity:.5">Contents behind share sheet</div>`}) +
+      dialog({title:'Create a Download Link',
+        sub:'Target: Q3 report.pdf · Documents',
+        body:`<div class="field-label">Label (optional)</div>
+              <div class="field placeholder">e.g. Q3 report for Alex</div>
+              <div class="field-label">Expires</div>
+              <div class="radio-row"><span class="radio">1 day</span><span class="radio sel def">7 days</span><span class="radio">30 days</span><span class="radio">Never</span></div>
+              <div class="callout">${I.alert}<span><strong>This link only works while this Host is online.</strong> If TailCloud or this computer goes offline, recipients see an error — files are not queued or relayed.</span></div>
+              <p class="note-line" style="margin-top:12px">No quotas, count limits or per-link size caps; the only ceiling is free disk on the Host. Password protection is a Later · #24 field.</p>`,
+        actions:`${G('links-list','Cancel','btn btn-outline')}${G('share-loading','Create link','btn btn-primary')}`})},
+
+  'share-loading': {group:'1 · #23 Share sheet', label:'Loading · creating link', role:'Host', status:'Tailscale connected',
+    note:'Loading copy shown only while the real link creation and Funnel mount reconciliation are in flight.',
+    html: folderView({tab:'contents', body:`<div class="empty" style="opacity:.5">Contents behind share sheet</div>`}) +
+      dialog({title:'Create a Download Link', sub:'Target: Q3 report.pdf · Documents',
+        body:`<div class="status-line"><span class="dot warn"></span>Creating Share Link…</div>
+              <p class="note-line" style="margin-top:12px">Funnel mount is added only when the first active link exists.</p>`,
+        actions:`${G('links-list','Cancel','btn btn-outline')}`})},
+
+  'share-created': {group:'1 · #23 Share sheet', label:'Created · copyable URL', role:'Host', status:'Tailscale connected',
+    note:'Copyable https://<machine>.<tailnet>.ts.net[:port]/s/<token> URL; :10000 appears only when the chosen Funnel port is not 443.',
+    html: folderView({tab:'contents', body:`<div class="empty" style="opacity:.5">Contents behind share sheet</div>`}) +
+      dialog({title:'Share Link created',
+        body:`<div class="field-label">Link</div>
+              <div class="field readonly" id="share-url">${SAMPLE_URL}</div>
+              <div style="display:flex;gap:8px;margin-top:12px">
+                ${COPY(SAMPLE_URL,'Copy link','btn btn-primary')}${G('links-list','Done','btn btn-ghost')}
+              </div>
+              <div class="copied" id="copied-msg"></div>
+              <div class="callout">${I.alert}<span><strong>This link only works while this Host is online.</strong> It is active until it expires or you revoke it.</span></div>
+              <p class="note-line" style="margin-top:12px">URL shape: https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net[:port]/s/&lt;token&gt; · 128-bit URL-safe token in the path only.</p>`,
+        actions:`${G('links-list','Open Links tab','btn btn-outline')}`})},
+
+  'share-error': {group:'1 · #23 Share sheet', label:'Error · creation failed', role:'Host', status:'Degraded', dot:'warn',
+    note:'Clear failure path with retry; no silent fallback to another transport or port.',
+    html: folderView({tab:'contents', body:`<div class="empty" style="opacity:.5">Contents behind share sheet</div>`}) +
+      dialog({danger:true, narrow:true, title:"Couldn't create the Share Link",
+        body:`<p>Check that Tailscale Funnel is enabled and a Funnel port is available, then try again.</p>
+              <div class="error-line">No relay fallback and no automatic port switch.</div>`,
+        actions:`${G('contents-share-menu','Cancel','btn btn-outline')}${G('funnel-approval','Try again','btn btn-primary')}`})},
+
+  'share-sheet-drop': {group:'1 · #23 Share sheet', label:'Drop Link form · Later #25', role:'Host', status:'Tailscale connected',
+    note:'LATER · #25 fixture: same online-only warning, untrusted-upload label, Recipient never sees folder contents.',
+    html: folderView({tab:'contents', body:`<div class="empty" style="opacity:.5">Contents behind share sheet</div>`}) +
+      dialog({title:'Create a Drop Link <span class="badge later">Later · #25</span>',
+        sub:'Target: Inbox/ · Documents',
+        body:`<div class="field-label">Label (optional)</div><div class="field placeholder">e.g. Drop files here</div>
+              <div class="field-label">Expires</div>
+              <div class="radio-row"><span class="radio">1 day</span><span class="radio sel def">7 days</span><span class="radio">30 days</span><span class="radio">Never</span></div>
+              <div class="callout">${I.alert}<span><strong>This link only works while this Host is online.</strong> Recipients can upload files into Inbox/ and cannot see what is already there. Uploads are untrusted — no antivirus scanning in v1.</span></div>`,
+        actions:`${G('contents-share-menu','Cancel','btn btn-outline')}<button class="btn btn-primary" disabled>Create link</button>`})},
+
+  // ── 2 · FUNNEL & ERRORS (#23) ──────────────────────────────────────────────
+  'funnel-approval': {group:'2 · #23 Funnel & errors', label:'Guided Funnel approval step', role:'Host', status:'Funnel pending', dot:'warn',
+    note:'Explicit chosen-port command only (never omitted --https, never any reset). Recheck verifies 443/8443 Serve-private handlers stay private.',
+    html: `<div class="centred"><div class="eyebrow">TailCloud · Public Share Links</div>
+        <h1>Enable public links once</h1>
+        <p class="lead">Share Links need Tailscale Funnel on this Host. Approve Funnel once in your Tailnet; TailCloud picks the first free Funnel port in order 443 → 8443 → 10000 and mounts the loopback link server there only while active links exist.</p>
+        <div class="badge ok" style="margin-bottom:8px">Chosen Funnel port: 10000</div>
+        <div class="code-field"><span class="mono">1.</span><div class="field code" id="funnel-cmd">${FUNNEL_CMD_HTML}</div>
+          ${COPY(FUNNEL_CMD,'Copy command','btn btn-outline btn-sm')}</div>
+        <div class="copied" id="copied-msg"></div>
+        <div class="callout">${I.alert}<span>TailCloud supplies the chosen free Funnel port and the loopback link server port. Existing 443/8443 Serve-private handlers stay private; no reset command is ever run.</span></div>
+        <div class="status-line"><span class="dot warn"></span>Checking Funnel access…</div>
+        <div class="error-line">“Funnel isn't enabled for this Tailnet yet.”</div>
+        <div style="display:flex;gap:10px;margin-top:22px">${G('share-sheet','Recheck','btn btn-primary')}${G('links-empty','Maybe later','btn btn-ghost')}</div>
+      </div>`},
+
+  'funnel-ports-taken': {group:'2 · #23 Funnel & errors', label:'All Funnel ports taken', role:'Host', status:'Public sharing unavailable', dot:'bad',
+    note:'443, 8443 and 10000 unavailable; no port switch to Serve-private handlers and no reset command.',
+    html: `<div class="centred"><div class="eyebrow">TailCloud · Public Share Links</div>
+        <h1>Public Share Links are unavailable</h1>
+        <p class="lead">Ports 443, 8443 and 10000 are in use by other services. Free one and recheck.</p>
+        <div class="callout">${I.alert}<span>TailCloud never touches Serve-private handlers or another app's Funnel mount, and never runs a reset command. Your existing Tailscale services are untouched.</span></div>
+        <div style="display:flex;gap:10px;margin-top:22px">${G('funnel-approval','Recheck','btn btn-primary')}${G('links-empty','Maybe later','btn btn-ghost')}</div>
+      </div>`},
+
+  'ts-off-banner': {group:'2 · #23 Funnel & errors', label:'Tailscale off banner', role:'Host', status:'Tailscale off', dot:'bad',
+    note:'Banner on Host surfaces while Tailscale is off; Recheck re-runs the readiness check.',
+    html: shell({section:'links', banner:TS_OFF, status:'Tailscale off', dot:'bad',
+      breadcrumb:`${G('contents-share-menu','← Documents','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>Links</strong>`,
+      body:`<div class="empty"><div class="empty-title">Share Links are unavailable</div>
+        <div class="empty-body">Start Tailscale, then press Recheck. Existing links stay listed and resume when this Host and TailCloud return — nothing is queued or relayed.</div></div>`})},
+
+  'host-offline-warn': {group:'2 · #23 Funnel & errors', label:'Host offline warning on create', role:'Host', status:'Host offline', dot:'bad',
+    note:'Creating a link while the Host is offline is blocked with a clear warning; links only work while this Host is online.',
+    html: folderView({tab:'contents', banner:HOST_OFF, status:'Host offline', dot:'bad',
+      body:`<div class="empty" style="opacity:.5">Contents behind banner</div>`}) +
+      dialog({danger:true, narrow:true, title:'This Host is offline',
+        body:`<p>A Share Link won't work until TailCloud and Tailscale are running on this Host. Recipients see a browser/Tailscale error or 502 — there is no queueing or relay fallback.</p>`,
+        actions:`${G('share-sheet','Recheck','btn btn-primary')}${G('links-list','Cancel','btn btn-outline')}`})},
+
+  // ── 3 · LINKS TAB (#23) ────────────────────────────────────────────────────
+  'links-empty': {group:'3 · #23 Links tab', label:'Empty Links tab', role:'Host', status:'Tailscale connected',
+    note:'Reserved #23 empty state; #26/#27 features listed as later-ticket placeholders.',
+    html: folderView({tab:'links',
+      actions:`${G('contents-share-menu','Share a file or folder','btn btn-primary btn-sm')}`,
+      body:`<div class="empty"><div class="empty-title">No Share Links yet</div>
+          <div class="empty-body">Share a file or folder from the Contents tab to send it to someone outside your Tailnet.</div>
+          ${G('contents-share-menu','Go to Contents','btn btn-primary')}</div>
+        <div class="callout">${I.alert}<span><strong>Share Links only work while this Host is online.</strong> A link is active until it expires or you revoke it.</span></div>
+        <div class="section-block" style="margin-top:26px;margin-bottom:0">
+          <div class="sect-head"><h2>Reserved for later tickets</h2><span class="meta">NOT IN #23</span></div>
+          <div class="rows">
+            <div class="row"><div class="r-main"><div class="r-title">Edit label / expiry / password <span class="badge later">Later · #26</span></div>
+              <div class="r-sub">Per-link activity log, desktop alerts, link deletion and clearing the log</div></div></div>
+            <div class="row"><div class="r-main"><div class="r-title">Per-folder Link Request settings <span class="badge later">Later · #26</span></div>
+              <div class="r-sub">Off by default; when enabled: Download only, max expiry 7 days, password not required</div></div></div>
+            <div class="row"><div class="r-main"><div class="r-title">Client Link Requests &amp; My requests <span class="badge later">Later · #27</span></div>
+              <div class="r-sub">Allowed options only; granted links appear here with a LoginName-attributed log entry</div></div></div>
+          </div>
+        </div>`})},
+
+  'links-list': {group:'3 · #23 Links tab', label:'Links list + Revoke', role:'Host', status:'Tailscale connected',
+    note:'Active / expired / revoked rows with Copy and Revoke. Edit, Log and Link Requests are #26/#27 fixtures.',
+    html: folderView({tab:'links',
+      actions:`${G('contents-share-menu','Share a file or folder','btn btn-primary btn-sm')}`,
+      body:`<table><thead><tr><th>Link</th><th>Permission</th><th>Expiry</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+            <tr><td><div class="r-title">Q3 report for Alex</div><div class="r-sub">Q3 report.pdf</div></td>
+              <td>Download</td><td class="num">Expires in 6 days</td><td><span class="badge ok">Active</span></td>
+              <td class="num">${COPY(SAMPLE_URL,'Copy','btn btn-outline btn-sm')}${G('revoke-confirm','Revoke','btn btn-ghost btn-sm')}</td></tr>
+            <tr><td><div class="r-title">Team handoff</div><div class="r-sub">Inbox/</div></td>
+              <td>Download</td><td class="num">Never</td><td><span class="badge ok">Active</span></td>
+              <td class="num">${COPY(SAMPLE_URL,'Copy','btn btn-outline btn-sm')}${G('revoke-confirm','Revoke','btn btn-ghost btn-sm')}</td></tr>
+            <tr><td><div class="r-title">Old handoff</div><div class="r-sub">archive.zip</div></td>
+              <td>Download</td><td class="num">Expired 3 days ago</td><td><span class="badge">Expired</span></td>
+              <td class="num">${COPY(SAMPLE_URL,'Copy','btn btn-outline btn-sm')}</td></tr>
+            <tr><td><div class="r-title">Revoked sample</div><div class="r-sub">notes.md</div></td>
+              <td>Download</td><td class="num">Expired 2 days ago</td><td><span class="badge bad">Revoked</span></td>
+              <td class="num">${COPY(SAMPLE_URL,'Copy','btn btn-outline btn-sm')}</td></tr>
+          </tbody></table>
+        <div class="copied" id="copied-msg"></div>
+        <div class="callout">${I.alert}<span><strong>Share Links only work while this Host is online.</strong> Revocation is permanent; revoked, expired and unknown links all show “This link is no longer available.”</span></div>
+        <p class="note-line" style="margin-top:14px">Active = not revoked and not expired; the Funnel mount exists only while at least one active link exists. Edit label/expiry/password, activity log, desktop alerts and Link Requests are reserved for Later · #26 / #27 (see <span data-go="link-detail-later" style="color:var(--signal);cursor:pointer;text-decoration:underline">later-ticket fixture</span>).</p>`})},
+
+  'revoke-confirm': {group:'3 · #23 Links tab', label:'Dialog · Revoke link', role:'Host', status:'Tailscale connected',
+    note:'Permanent revocation; Cancel is default focus. The last active link also removes the Funnel mount.',
+    html: folderView({tab:'links',
+      body:`<div class="empty" style="opacity:.5">Links list behind dialog</div>`}) +
+      dialog({danger:true, narrow:true, title:'Revoke this Share Link?',
+        body:`<p>This link stops working immediately and cannot be restored. Anyone opening it will see “This link is no longer available.”</p>
+              <div class="status-line"><span class="dot warn"></span>Revoking Share Link…</div>
+              <div class="error-line">Couldn't revoke the Share Link. Try again.</div>`,
+        actions:`${G('links-list','Cancel','btn btn-outline')}${G('links-empty','Revoke link','btn btn-danger')}`})},
+
+  'link-detail-later': {group:'3 · #23 Links tab', label:'Later · #26/#27 detail fixture', role:'Host', status:'Tailscale connected',
+    note:'Explicit later-ticket placeholder so #23 does not build edit/log/alerts/Link Requests.',
+    html: folderView({tab:'links',
+      body:`<div class="placeholder-panel"><span class="badge later">Later · #26 / #27</span>
+          <h3 style="margin-top:14px">Full link management, activity log and Link Requests</h3>
+          <p>#23 builds only the Links list, Copy and Revoke. #26 adds edit label/expiry/password, per-link activity log (timestamp, event, file/folder name, size, completion, trusted X-Forwarded-For Recipient IP; LoginName for tailnet Link Requests), desktop alerts, log clearing and per-folder Link Request settings. #27 adds Client Request a link and My requests.</p>
+          ${G('links-list','← Back to #23 Links list','btn btn-outline btn-sm')}
+        </div>`})},
+
+  // ── 4 · RECIPIENT WEB PAGES (#23) ──────────────────────────────────────────
+  'recipient-file': {group:'4 · #23 Recipient web', label:'Download Link — file', role:'Recipient web', status:'HTTPS · no account',
+    note:'Minimal server-rendered HTML; CSP self only so inline CSS + system fonts, no external assets or tracking cookies.',
+    html: web({inner:`<h1 id="page-title">Q3 report.pdf</h1>
+        <div class="web-sub">2.4 MB · Shared with you</div>
+        <button class="web-btn" type="button">Download</button>
+        <div class="web-foot">This link works only while the Host is online. No account or Tailscale needed.</div>`})},
+
+  'recipient-folder': {group:'4 · #23 Recipient web', label:'Download Link — folder', role:'Recipient web', status:'HTTPS · no account',
+    note:'Folder page lists files with individual downloads plus Download all (one streamed .zip). No directory listings outside the target folder.',
+    html: web({inner:`<h1 id="page-title">Inbox</h1>
+        <div class="web-sub">4 files · Shared with you</div>
+        <div class="web-list">
+          <div class="web-row"><span class="w-name">Q3 report.pdf</span><span class="w-size">2.4 MB</span><a href="#">Download</a></div>
+          <div class="web-row"><span class="w-name">notes.md</span><span class="w-size">14 KB</span><a href="#">Download</a></div>
+          <div class="web-row"><span class="w-name">photo-01.jpg</span><span class="w-size">1.8 MB</span><a href="#">Download</a></div>
+          <div class="web-row"><span class="w-name">photo-02.jpg</span><span class="w-size">2.1 MB</span><a href="#">Download</a></div>
+        </div>
+        <button class="web-btn" type="button">Download all (.zip)</button>
+        <div class="web-foot">Download all streams one .zip of this folder. This link works only while the Host is online.</div>`})},
+
+  'recipient-unavailable': {group:'4 · #23 Recipient web', label:'Unavailable (unknown / expired / revoked)', role:'Recipient web', status:'Link unavailable',
+    note:'The same constant page for unknown, expired and revoked tokens — no reason, no oracle, no retry.',
+    html: web({url:'https://omarchy.destitutemusic.ts.net:10000/s/unknown-or-revoked',
+      inner:`<h1 id="page-title">This link is no longer available.</h1>
+        <div class="web-foot">No account, no sign-in, no further information.</div>`})},
+
+  'recipient-offline': {group:'4 · #23 Recipient web', label:'Host offline behaviour note', role:'Behaviour note', status:'No fallback',
+    note:'Not a designed server page: browser/Tailscale error or 502 with no queueing, retry or relay fallback.',
+    html: web({url:'https://omarchy.destitutemusic.ts.net:10000/s/k7Qp2vRm9Xw4pL2q',
+      inner:`<div class="web-alert"><strong>Host offline — behaviour note (not a TailCloud page)</strong><br>
+          When the Host is offline, the Recipient sees a browser/Tailscale error or 502. TailCloud does not serve a custom fallback page.</div>
+        <h1 id="page-title">No queueing or relay fallback</h1>
+        <div class="web-sub">502 Bad Gateway / Tailscale error</div>
+        <p style="font-size:13px;line-height:1.6;color:var(--muted)">Links stay listed on the Host and resume when the Host and app return. Creating a link warns that it only works while the Host is online; #23 adds no retry queue, relay or alternate transport.</p>
+        <div class="web-foot">Documented so #23 does not invent a fallback UI.</div>`})},
+
+  // ── 5 · LATER TICKETS (#24/#25) ────────────────────────────────────────────
+  'recipient-password-later': {group:'5 · Later #24/#25', label:'Password prompt · Later #24', role:'Recipient web', status:'Later · #24',
+    note:'Password prompt first; 5 wrong attempts per link+IP → 1-minute lockout doubling to 15 minutes; 1-hour HttpOnly cookie scoped to /s/<token>.',
+    html: web({inner:`<div class="badge later" style="margin-bottom:18px">Later · #24</div>
+        <h1 id="page-title">Enter the password</h1>
+        <div class="web-sub">This link is protected.</div>
+        <div class="field" style="max-width:340px;background:var(--surface)">Password</div>
+        <div style="margin-top:14px"><button class="web-btn" type="button">Continue</button></div>
+        <div class="web-alert" style="margin-top:22px">Too many incorrect attempts. Try again in 1 minute.</div>
+        <div class="web-foot">Argon2id hash with per-link salt; no password hints. A correct password sets a 1-hour HttpOnly session cookie scoped to /s/&lt;token&gt;. Per-IP limit: 60 requests/min (burst 30) → 429.</div>`})},
+
+  'recipient-drop-later': {group:'5 · Later #24/#25', label:'Drop Link upload · Later #25', role:'Recipient web', status:'Later · #25',
+    note:'Multiple files, progress, success, untrusted-upload label; Recipient never sees folder contents.',
+    html: web({inner:`<div class="badge later" style="margin-bottom:18px">Later · #25</div>
+        <h1 id="page-title">Upload files to Inbox</h1>
+        <div class="web-sub">Choose files to send. You cannot see what is already in this folder.</div>
+        <div class="web-alert">Uploads are untrusted and are not antivirus-scanned in v1.</div>
+        <button class="web-btn" type="button">Choose files</button>
+        <div class="web-list" style="margin-top:22px">
+          <div class="web-row"><span class="w-name">notes.md</span><span class="w-size">42%</span></div>
+          <div class="progress" style="margin:-8px 14px 10px"><i style="width:42%"></i></div>
+          <div class="web-row"><span class="w-name">photo.jpg</span><span class="w-size">Uploaded</span></div>
+        </div>
+        <div class="web-foot">Files keep their names; an existing name becomes name (1).ext. Uploads are refused if free disk would drop below 1 GB or 5%, and at most 4 uploads run at once. Protected Drop Links prompt for the password first.</div>`})}
+};
+
+const order = Object.keys(SCREENS);
+const sel = document.getElementById('screen-select');
+const app = document.getElementById('app');
+let current = 'contents-share-menu';
+
+for (const id of order) {
+  const s = SCREENS[id];
+  const opt = document.createElement('option');
+  opt.value = id;
+  opt.textContent = `${s.group} — ${s.label}`;
+  sel.appendChild(opt);
+}
+function copyValue(value){
+  window.__lastCopied = value;
+  navigator.clipboard?.writeText(value).catch(()=>{});
+  const msg = document.getElementById('copied-msg');
+  if(msg) msg.textContent = 'Copied to clipboard';
+  document.querySelectorAll('[data-copy]').forEach(b => {
+    if(b.getAttribute('data-copy') === value){
+      const old = b.textContent;
+      b.textContent = 'Copied';
+      setTimeout(()=>b.textContent = old, 1200);
+    }
+  });
+}
+function render(id){
+  if(!SCREENS[id]) id = 'contents-share-menu';
+  current = id;
+  const s = SCREENS[id];
+  sel.value = id;
+  if(location.hash.slice(1) !== id) history.replaceState(null, '', '#' + id);
+  document.getElementById('tb-name').textContent = 'tailcloud';
+  document.getElementById('tb-status').innerHTML = `<span class="dot ${s.dot||''}"></span>${s.status}`;
+  document.getElementById('note-tag').textContent = `${s.role.toUpperCase()} · ${s.label}`;
+  document.getElementById('note-text').textContent = s.note;
+  app.innerHTML = s.html;
+  document.getElementById('prev').disabled = order.indexOf(id) === 0;
+  document.getElementById('next').disabled = order.indexOf(id) === order.length - 1;
+}
+sel.addEventListener('change', e => render(e.target.value));
+document.getElementById('prev').addEventListener('click', () => render(order[order.indexOf(current)-1]));
+document.getElementById('next').addEventListener('click', () => render(order[order.indexOf(current)+1]));
+app.addEventListener('click', e => {
+  const c = e.target.closest('[data-copy]');
+  if(c){ copyValue(c.getAttribute('data-copy')); return; }
+  const target = e.target.closest('[data-go]');
+  if(target) render(target.getAttribute('data-go'));
+});
+document.addEventListener('keydown', e => {
+  if(e.target.tagName === 'SELECT') return;
+  if(e.key === 'ArrowLeft') render(order[order.indexOf(current)-1]);
+  if(e.key === 'ArrowRight') render(order[order.indexOf(current)+1]);
+});
+render(location.hash.slice(1) || 'contents-share-menu');
+window.addEventListener('hashchange', () => render(location.hash.slice(1) || 'contents-share-menu'));
+</script>
+</body>
+</html>
