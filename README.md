@@ -4,7 +4,7 @@
 
 TailCloud turns a drive or folder on your computer into a personal cloud: your other devices on [Tailscale](https://tailscale.com) see it as a network drive, and you can send any file or folder to someone outside your tailnet as a link they can download from (or upload to).
 
-> **Status: v1 scaffold.** The spec, architecture decisions and user flows are written in `docs/`. The monorepo workspace, Tauri 2 desktop app shell, `tailcloud-core` Rust library skeleton and CI are in place; feature tickets add the Tailscale adapter, host service, discovery, Taildrive client and link server.
+> **Status: early v1 build.** The spec, architecture decisions and user flows are written in `docs/`. The monorepo workspace, Tauri 2 desktop app, Host onboarding (Tailscale check, folder attach, guided Taildrive policy step), Shared Folders backed by the Tailscale CLI and a local SQLite store are in place; later tickets add discovery, the Taildrive WebDAV client and Share Links.
 
 ## The user story
 
@@ -34,8 +34,8 @@ It is a self-hosted blend of Dropbox (files on your devices), Google Drive (shar
 Prerequisites:
 
 - Node 22.12+ and pnpm 12 (pinned in `package.json`).
-- Rust 1.92+ (Tauri 2.13 requires it; `rust-toolchain.toml` pins the stable channel with rustfmt and clippy).
-- On Linux, the Tauri 2 system libraries: `webkit2gtk-4.1`, GTK 3, libsoup 3, librsvg, OpenSSL and `pkg-config`.
+- Rust 1.94+ (`rust-toolchain.toml` pins the stable channel with rustfmt and clippy).
+- On Linux, the Tauri 2 system libraries: `webkit2gtk-4.1`, GTK 3, libsoup 3, librsvg, OpenSSL, `pkg-config`, and `ayatana-appindicator3` for the tray.
 
 From a fresh clone:
 
@@ -56,7 +56,16 @@ pnpm --filter @tailcloud/app tauri build   # release build (add --no-bundle for 
 
 Frontend only: `pnpm dev` serves Vite at http://localhost:1420; `pnpm build` writes `apps/tailcloud/dist`.
 
-CI (`.github/workflows/ci.yml`) runs rustfmt, clippy, `cargo test`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, and builds the app on Linux, Windows and macOS on every push and pull request.
+Desktop smoke tests (clean-launch Welcome and seeded Home with a fake Tailscale CLI):
+
+```sh
+pnpm --filter @tailcloud/app tauri build --debug --no-bundle
+xvfb-run -a node scripts/desktop-smoke.mjs   # on Linux; needs a display otherwise
+```
+
+The smoke run uses `TAILCLOUD_DATA_DIR` for an isolated store and `TAILCLOUD_DISABLE_AUTOSTART=1` so it never changes the machine's login items.
+
+CI (`.github/workflows/ci.yml`) runs rustfmt, clippy, `cargo test`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, the Linux desktop smoke test, and builds the app on Linux, Windows and macOS on every push and pull request.
 
 ## Planning workflow (Matt Pocock skills)
 
