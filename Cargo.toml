@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/tailcloud-core", "apps/tailcloud/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/destitutemusic/tailcloud"
+rust-version = "1.92"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
