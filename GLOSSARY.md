@@ -43,3 +43,7 @@ _Avoid_: upload link, request link
 **Recipient**:
 A person outside the **Tailnet** who opens a **Share Link**.
 _Avoid_: guest, visitor, external user
+
+**Link Request**:
+A **Client**'s request for a **Share Link**, granted immediately when it fits the link permissions the **Host Owner** set for the **Shared Folder** in advance.
+_Avoid_: share request, link ask
