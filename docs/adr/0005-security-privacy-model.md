@@ -7,11 +7,11 @@ The only internet-facing surface is the Funnel port running the link server; tai
 **Public link hardening**
 
 - Tokens are 128-bit CSPRNG values in the path only; unknown, expired and revoked tokens all show the same "This link is no longer available." page (no oracle), compared in constant time.
-- Rate limits: public link routes capped per IP (60 requests/min, burst 30) → 429; 5 wrong passwords per link+IP → 1-minute lockout doubling to 15 minutes; after a correct password a short-lived HttpOnly cookie scoped to `/s/<token>` (1 hour) carries the session.
+- Rate limits: public link routes capped per IP (60 requests/min, burst 30) → 429; 5 wrong passwords per link+IP → 1-minute lockout doubling to 15 minutes. The per-IP key is the trusted `X-Forwarded-For` value written by the local `tailscaled` Serve/Funnel proxy (client-supplied headers ignored; fallback `127.0.0.1` when XFF is absent in loopback tests), because the link server binds only `127.0.0.1`. After a correct password a short-lived HttpOnly cookie scoped to `/s/<token>` (1 hour) carries the session.
 - Passwords stored as Argon2id hashes with a per-link salt; never plaintext, never logged; no hints.
-- Uploads: file names sanitised (no path separators, NUL, `.` or `..`); streamed to a `.part` file and atomically renamed; at most 4 concurrent uploads per link; an upload is refused if it would leave less than 1 GB or 5% of the disk free (whichever is larger); **no AV scanning in v1** — Drop uploads are labelled untrusted in the UI.
+- Uploads: file names sanitised (no path separators, NUL, `.` or `..`); streamed to a `.part` file and atomically renamed, with `.part` files removed on abort and at startup; at most 4 concurrent uploads per link; an upload is refused if it would leave less than 1 GB or 5% of the disk free (whichever is larger); **no AV scanning in v1** — Drop uploads are labelled untrusted on the Recipient upload page and the Host surface.
 - Filesystem confinement: every resolved path must stay inside the link's target folder; symlinks pointing outside are refused; no directory listings.
-- Response headers on link pages: CSP (self only), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, HSTS on Funnel responses.
+- Response headers on link pages: CSP (self only), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, HSTS set by the link server and verified at the loopback seam and on the reference host.
 
 **Tailnet and local boundaries**
 
@@ -21,7 +21,7 @@ The only internet-facing surface is the Funnel port running the link server; tai
 **Privacy**
 
 - No telemetry, no analytics, no crash reporting, no phone-home in v1; TailCloud has no servers of its own.
-- Tokens, password hashes, activity logs (which include Recipient IPs and file names) and settings stay in the app's local data directory with owner-only permissions (0600); never uploaded; logs are cleared by the Host Owner. No user-agent or cookie tracking is stored.
+- Tokens, password hashes, activity logs (which include trusted `X-Forwarded-For` Recipient IPs for public links, `LoginName` for tailnet Link Requests, and file names) and settings stay in the app's local data directory with owner-only permissions (0600); never uploaded; logs are cleared by the Host Owner. No user-agent or cookie tracking is stored.
 - TailCloud adds no encryption to user files or its own store beyond the OS; docs advise full-disk encryption.
 - No API keys or service credentials exist in v1; Tailscale sign-in stays with Tailscale.
 

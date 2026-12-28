@@ -13,5 +13,5 @@ TailCloud v1 must ship on Windows, macOS, Linux, Android and iOS from one codeba
 - One monorepo: pnpm workspace (`apps/tailcloud`, a Tauri 2 project covering all five platforms) plus Cargo workspace (`crates/tailcloud-core`). The host service runs in-process on the desktop app's Rust side; mobile builds compile the host side out (phones are clients only). A headless `tailcloud-cli` can be added later against the same crate.
 - Rust is the only systems language; no Node runtime ships.
 - Support floor: Windows 10 1809+, macOS 13+, Ubuntu 22.04+ / Fedora 38+ class (webkit2gtk-4.1) x86_64, Android 10+ (API 29+), iOS 16+, Tailscale 1.64+ (tested against 1.104).
-- Desktop ships direct (notarised macOS, signed Windows installer, distro package/AppImage for Linux); mobile via App Store and Google Play.
+- Desktop ships direct (notarised macOS, signed Windows installer, distro package/AppImage for Linux); Android as a signed APK for direct install (Google Play later); iOS via the App Store / TestFlight.
 - Risks to spike early: Taildrive's cleartext HTTP on iOS/Android (ATS and cleartext exceptions), iOS guideline 4.2 / 4.2.3(i) for a Tailscale-dependent client, macOS sandbox versus a persistent host.

@@ -8,6 +8,8 @@ TailCloud is a self-hosted personal cloud on Tailscale: a Host shares folders wi
 A private network of **Devices** connected by Tailscale; the boundary for access without a link.
 _Avoid_: network, VPN, LAN
 
+Tailscale's own terms ("node", "peer", "machine") appear where they name Tailscale APIs or policy concepts; the product vocabulary above governs user-facing text.
+
 **Device**:
 A computer or phone with TailCloud installed.
 _Avoid_: node, peer, machine
@@ -25,7 +27,7 @@ A **Device** using another **Host**'s **Shared Folders**; one **Device** can be 
 _Avoid_: viewer, peer
 
 **Shared Folder**:
-A folder on a **Host** that every **Device** on the **Tailnet** can read and write.
+A folder on a **Host** that member-owned **Devices** on the **Tailnet** can read and write over Taildrive, subject to tailnet policy grants.
 _Avoid_: attached folder, drive, share, library
 
 **Share Link**:
