@@ -159,9 +159,15 @@ fn ready_status(version: &str) -> TailscaleStatus {
     TailscaleStatus {
         version: version.to_string(),
         tailnet_name: "example.com".to_string(),
+        magic_dns_suffix: Some("tail123.ts.net".to_string()),
+        self_id: Some("n-self".to_string()),
+        host_name: "host".to_string(),
         dns_name: "host.tail123.ts.net.".to_string(),
         tailscale_ips: vec!["100.64.0.1".to_string()],
+        self_user_id: Some("1".to_string()),
         cap_map,
+        peers: vec![],
+        users: BTreeMap::new(),
     }
 }
 
@@ -173,9 +179,15 @@ fn status_with_attrs(version: &str, attrs: &[&str]) -> TailscaleStatus {
     TailscaleStatus {
         version: version.to_string(),
         tailnet_name: "example.com".to_string(),
+        magic_dns_suffix: Some("tail123.ts.net".to_string()),
+        self_id: Some("n-self".to_string()),
+        host_name: "host".to_string(),
         dns_name: "host.tail123.ts.net.".to_string(),
         tailscale_ips: vec!["100.64.0.1".to_string()],
+        self_user_id: Some("1".to_string()),
         cap_map,
+        peers: vec![],
+        users: BTreeMap::new(),
     }
 }
 
@@ -677,6 +689,8 @@ fn caller_attribution_uses_whois_login_name() {
             display_name: Some("Alice Example".to_string()),
             node_name: Some("alice-laptop".to_string()),
             node_id: Some("node-1".to_string()),
+            node_tags: vec![],
+            user_id: Some("1".to_string()),
         },
     );
 

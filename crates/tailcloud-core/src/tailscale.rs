@@ -47,14 +47,68 @@ impl fmt::Display for TailscaleError {
 
 impl std::error::Error for TailscaleError {}
 
+/// A user in the tailnet's `User` map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserProfile {
+    pub id: String,
+    pub login_name: String,
+    pub display_name: Option<String>,
+}
+
+/// One peer from the `Peer` map of `tailscale status --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerInfo {
+    pub id: Option<String>,
+    pub host_name: String,
+    pub dns_name: String,
+    pub tailscale_ips: Vec<String>,
+    pub online: bool,
+    pub last_seen: Option<String>,
+    pub user_id: Option<String>,
+    pub tags: Vec<String>,
+}
+
 /// Parsed, normalised result of `tailscale status --json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TailscaleStatus {
     pub version: String,
     pub tailnet_name: String,
+    pub magic_dns_suffix: Option<String>,
+    pub self_id: Option<String>,
+    pub host_name: String,
     pub dns_name: String,
     pub tailscale_ips: Vec<String>,
+    pub self_user_id: Option<String>,
     pub cap_map: BTreeMap<String, serde_json::Value>,
+    pub peers: Vec<PeerInfo>,
+    pub users: BTreeMap<String, UserProfile>,
+}
+
+impl TailscaleStatus {
+    /// Peers eligible for TailCloud discovery/announcements: online, untagged
+    /// devices owned by a user in this tailnet's `User` map, with a usable
+    /// MagicDNS name and at least one Tailscale IP, excluding this device.
+    pub fn member_peers(&self) -> Vec<&PeerInfo> {
+        self.peers
+            .iter()
+            .filter(|peer| {
+                peer.online
+                    && peer.tags.is_empty()
+                    && !peer.dns_name.is_empty()
+                    && !peer.tailscale_ips.is_empty()
+                    && peer
+                        .user_id
+                        .as_deref()
+                        .is_some_and(|user_id| self.users.contains_key(user_id))
+                    && peer.id.as_deref() != Some(self.self_id.as_deref().unwrap_or(""))
+            })
+            .collect()
+    }
+
+    /// True when `user_id` belongs to a user in this tailnet's `User` map.
+    pub fn is_member_user(&self, user_id: Option<&str>) -> bool {
+        user_id.is_some_and(|user_id| self.users.contains_key(user_id))
+    }
 }
 
 /// One entry from `tailscale drive list`.
@@ -72,6 +126,11 @@ pub struct WhoisIdentity {
     pub display_name: Option<String>,
     pub node_name: Option<String>,
     pub node_id: Option<String>,
+    /// Non-empty when this is a tagged device (rejected by the 47800 gate).
+    pub node_tags: Vec<String>,
+    /// User ID from `UserProfile.ID` (fallback `Node.User`), matched against
+    /// the Host's tailnet `User` map to reject shared-in guests.
+    pub user_id: Option<String>,
 }
 
 /// All Tailscale access the app needs, injected as a trait in tests.
@@ -241,6 +300,12 @@ pub fn parse_status_json(json: &str) -> Result<TailscaleStatus, TailscaleError> 
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let magic_dns_suffix = value
+        .get("CurrentTailnet")
+        .and_then(|tailnet| tailnet.get("MagicDNSSuffix"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|suffix| !suffix.is_empty())
+        .map(str::to_string);
 
     let mut tailscale_ips = string_array(self_node.get("TailscaleIPs"));
     if tailscale_ips.is_empty() {
@@ -257,13 +322,120 @@ pub fn parse_status_json(json: &str) -> Result<TailscaleStatus, TailscaleError> 
         })
         .unwrap_or_default();
 
+    let self_id = self_node
+        .get("ID")
+        .or_else(|| self_node.get("StableID"))
+        .and_then(scalar_to_string);
+    let host_name = self_node
+        .get("HostName")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let self_user_id = self_node.get("UserID").and_then(scalar_to_string);
+
+    let users = parse_users(value.get("User"));
+    let peers = parse_peers(value.get("Peer"));
+
     Ok(TailscaleStatus {
         version,
         tailnet_name,
+        magic_dns_suffix,
+        self_id,
+        host_name,
         dns_name,
         tailscale_ips,
+        self_user_id,
         cap_map,
+        peers,
+        users,
     })
+}
+
+fn parse_users(value: Option<&serde_json::Value>) -> BTreeMap<String, UserProfile> {
+    let mut users = BTreeMap::new();
+    let Some(map) = value.and_then(serde_json::Value::as_object) else {
+        return users;
+    };
+    for (key, raw) in map {
+        let Some(object) = raw.as_object() else {
+            continue;
+        };
+        let login_name = ["LoginName", "Name"]
+            .into_iter()
+            .find_map(|field| object.get(field).and_then(serde_json::Value::as_str))
+            .filter(|name| !name.is_empty());
+        let Some(login_name) = login_name else {
+            continue;
+        };
+        let display_name = object
+            .get("DisplayName")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        users.insert(
+            key.clone(),
+            UserProfile {
+                id: key.clone(),
+                login_name: login_name.to_string(),
+                display_name,
+            },
+        );
+    }
+    users
+}
+
+fn parse_peers(value: Option<&serde_json::Value>) -> Vec<PeerInfo> {
+    let mut peers = Vec::new();
+    let Some(map) = value.and_then(serde_json::Value::as_object) else {
+        return peers;
+    };
+    for raw in map.values() {
+        let Some(object) = raw.as_object() else {
+            continue;
+        };
+        let dns_name = object
+            .get("DNSName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let tailscale_ips = string_array(object.get("TailscaleIPs"));
+        // Ignore peers without a usable MagicDNS name and Tailscale IP.
+        if dns_name.is_empty() || tailscale_ips.is_empty() {
+            continue;
+        }
+        let id = object
+            .get("ID")
+            .or_else(|| object.get("NodeID"))
+            .and_then(scalar_to_string);
+        let host_name = object
+            .get("HostName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let online = object
+            .get("Online")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let last_seen = object
+            .get("LastSeen")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let user_id = object.get("UserID").and_then(scalar_to_string);
+        let mut tags = string_array(object.get("Tags"));
+        tags.retain(|tag| !tag.is_empty());
+        peers.push(PeerInfo {
+            id,
+            host_name,
+            dns_name,
+            tailscale_ips,
+            online,
+            last_seen,
+            user_id,
+            tags,
+        });
+    }
+    peers
 }
 
 fn string_array(value: Option<&serde_json::Value>) -> Vec<String> {
@@ -315,12 +487,20 @@ pub fn parse_whois_json(json: &str) -> Result<WhoisIdentity, TailscaleError> {
     let node_id = node
         .and_then(|node| node.get("StableID").or_else(|| node.get("ID")))
         .and_then(scalar_to_string);
+    let mut node_tags = string_array(node.and_then(|node| node.get("Tags")));
+    node_tags.retain(|tag| !tag.is_empty());
+    let node_user = node
+        .and_then(|node| node.get("User"))
+        .and_then(scalar_to_string);
+    let user_id = profile.get("ID").and_then(scalar_to_string).or(node_user);
 
     Ok(WhoisIdentity {
         login_name,
         display_name,
         node_name,
         node_id,
+        node_tags,
+        user_id,
     })
 }
 

@@ -4,9 +4,12 @@
 //! the host file service, host discovery, the Taildrive WebDAV client and the
 //! public link server. The desktop and mobile apps are thin shells over it.
 
+pub mod clock;
 pub mod discovery;
+pub mod hello;
 pub mod host;
 pub mod links;
+pub mod service;
 pub mod store;
 pub mod taildrive;
 pub mod tailscale;

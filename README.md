@@ -4,7 +4,7 @@
 
 TailCloud turns a drive or folder on your computer into a personal cloud: your other devices on [Tailscale](https://tailscale.com) see it as a network drive, and you can send any file or folder to someone outside your tailnet as a link they can download from (or upload to).
 
-> **Status: early v1 build.** The spec, architecture decisions and user flows are written in `docs/`. The monorepo workspace, Tauri 2 desktop app, Host onboarding (Tailscale check, folder attach, guided Taildrive policy step), Shared Folders backed by the Tailscale CLI and a local SQLite store are in place; later tickets add discovery, the Taildrive WebDAV client and Share Links.
+> **Status: early v1 build.** The spec, architecture decisions and user flows are written in `docs/`. The monorepo workspace, Tauri 2 desktop app, Host onboarding (Tailscale check, folder attach, guided Taildrive policy step), Shared Folders backed by the Tailscale CLI and a local SQLite store, the 47800 Host app service (`GET /tailcloud/v1/hello` plus `whois`-gated Link Request routes), desktop host discovery with the Devices list and port-busy screen, and Host announcements for the mobile listener are in place; later tickets add the Taildrive WebDAV client and Share Links.
 
 ## The user story
 
@@ -56,7 +56,7 @@ pnpm --filter @tailcloud/app tauri build   # release build (add --no-bundle for 
 
 Frontend only: `pnpm dev` serves Vite at http://localhost:1420; `pnpm build` writes `apps/tailcloud/dist`.
 
-Desktop smoke tests (clean-launch Welcome and seeded Home with a fake Tailscale CLI):
+Desktop smoke tests (clean-launch Welcome, seeded Home, host discovery against a local hello responder, and the port-47800-busy screen with a fake Tailscale CLI):
 
 ```sh
 pnpm --filter @tailcloud/app tauri build --debug --no-bundle

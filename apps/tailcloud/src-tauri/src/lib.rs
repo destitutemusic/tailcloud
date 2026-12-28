@@ -7,9 +7,11 @@
 mod platform;
 mod smoke;
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -17,10 +19,19 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+use tailcloud_core::clock::{Clock, SystemClock};
+use tailcloud_core::discovery::{
+    AnnounceTrigger, AnnouncerConfig, DiscoveredHost, Discovery, DiscoveryConfig, HostAnnouncer,
+};
+use tailcloud_core::hello::HelloPayload;
 use tailcloud_core::host::{
     attach_folder as core_attach_folder, remove_folder as core_remove_folder,
 };
 use tailcloud_core::links::{quit_warning, ActiveLinks, NoActiveLinks};
+use tailcloud_core::service::{
+    start_host_service, HostServiceConfig, HostServiceStartError, RunningHostService,
+    HOST_SERVICE_PORT,
+};
 use tailcloud_core::store::{SharedFolder, Store, StoreError};
 use tailcloud_core::tailscale::{
     check_readiness as core_check_readiness, CliTailscale, Readiness, TailscaleAdapter,
@@ -32,13 +43,41 @@ const ALLOWED_EXTERNAL_URLS: [&str; 2] = [
     "https://login.tailscale.com/admin/acls/file",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostServiceState {
+    Running,
+    Stopped,
+    PortBusy,
+    Unavailable,
+}
+
+impl HostServiceState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::PortBusy => "port_busy",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+struct HostServiceManager {
+    state: HostServiceState,
+    running: Option<RunningHostService>,
+    announcer: Option<Arc<HostAnnouncer>>,
+}
+
 /// Shared application state managed by Tauri.
 pub struct AppState {
-    store: Mutex<Store>,
+    store: Arc<Mutex<Store>>,
     tailscale: Arc<dyn TailscaleAdapter>,
     autostart: Arc<dyn platform::Autostart>,
     active_links: Arc<dyn ActiveLinks>,
     quitting: AtomicBool,
+    clock: Arc<dyn Clock>,
+    discovery: Arc<Discovery>,
+    host_service: Mutex<HostServiceManager>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,11 +122,40 @@ pub struct SettingsDto {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HostDto {
+    node_id: String,
+    display_name: String,
+    magic_dns_name: String,
+    online: bool,
+    last_seen: Option<i64>,
+}
+
+impl From<DiscoveredHost> for HostDto {
+    fn from(host: DiscoveredHost) -> Self {
+        Self {
+            node_id: host.node_id,
+            display_name: host.display_name,
+            magic_dns_name: host.magic_dns_name,
+            online: host.online,
+            last_seen: host.last_seen,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostServiceStatusDto {
+    state: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BootstrapDto {
     start_screen: String,
     folders: Vec<SharedFolderDto>,
     settings: SettingsDto,
     tailscale_available: bool,
+    host_service: String,
+    hosts: Vec<HostDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -190,6 +258,145 @@ pub(crate) fn quit_app(app: &AppHandle) {
     app.exit(0);
 }
 
+fn discovery_config_from_env() -> DiscoveryConfig {
+    let mut config = DiscoveryConfig::default();
+    // Smoke/test fixture hook: comma-separated `magic-name=ip:port` overrides.
+    if let Ok(raw) = std::env::var("TAILCLOUD_DISCOVERY_ENDPOINTS") {
+        for entry in raw.split(',') {
+            let Some((name, addr)) = entry.split_once('=') else {
+                continue;
+            };
+            let Ok(addr) = addr.trim().parse::<SocketAddr>() else {
+                continue;
+            };
+            config
+                .endpoint_overrides
+                .insert(name.trim().trim_end_matches('.').to_ascii_lowercase(), addr);
+        }
+    }
+    config
+}
+
+fn set_host_service_state(state: &AppState, next: HostServiceState) {
+    if let Ok(mut manager) = state.host_service.lock() {
+        let old_running = manager.running.take();
+        manager.announcer = None;
+        manager.state = next;
+        drop(manager);
+        if let Some(running) = old_running {
+            running.shutdown();
+        }
+    }
+}
+
+/// Starts, keeps or stops the 47800 Host app service according to the Host
+/// role (a Host is a desktop Device with at least one Shared Folder) and
+/// Tailscale availability. Never switches ports.
+fn ensure_host_service_state(state: &AppState) -> HostServiceState {
+    let has_folders = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.shared_folders().ok())
+        .is_some_and(|folders| !folders.is_empty());
+
+    if !has_folders {
+        set_host_service_state(state, HostServiceState::Stopped);
+        return HostServiceState::Stopped;
+    }
+
+    if let Ok(manager) = state.host_service.lock() {
+        if manager.state == HostServiceState::Running && manager.running.is_some() {
+            return HostServiceState::Running;
+        }
+    }
+
+    let status = match state.tailscale.status() {
+        Ok(status) => status,
+        Err(_) => {
+            set_host_service_state(state, HostServiceState::Unavailable);
+            return HostServiceState::Unavailable;
+        }
+    };
+    let hello = match HelloPayload::from_status(&status) {
+        Ok(hello) => hello,
+        Err(_) => {
+            set_host_service_state(state, HostServiceState::Unavailable);
+            return HostServiceState::Unavailable;
+        }
+    };
+    let bind_addrs: Vec<SocketAddr> = status
+        .tailscale_ips
+        .iter()
+        .filter_map(|ip| ip.parse::<IpAddr>().ok())
+        .map(|ip| SocketAddr::new(ip, HOST_SERVICE_PORT))
+        .collect();
+    if bind_addrs.is_empty() {
+        set_host_service_state(state, HostServiceState::Unavailable);
+        return HostServiceState::Unavailable;
+    }
+
+    match start_host_service(HostServiceConfig {
+        bind_addrs,
+        hello: hello.clone(),
+        tailscale: state.tailscale.clone(),
+        store: state.store.clone(),
+        clock: state.clock.clone(),
+    }) {
+        Ok(running) => {
+            let announcer = Arc::new(HostAnnouncer::new(
+                state.tailscale.clone(),
+                hello,
+                AnnouncerConfig::default(),
+                state.clock.clone(),
+            ));
+            let startup_announcer = announcer.clone();
+            std::thread::spawn(move || {
+                let _ = startup_announcer.announce(AnnounceTrigger::Startup);
+            });
+            let old_running = if let Ok(mut manager) = state.host_service.lock() {
+                manager.state = HostServiceState::Running;
+                manager.announcer = Some(announcer);
+                manager.running.replace(running)
+            } else {
+                None
+            };
+            if let Some(old_running) = old_running {
+                old_running.shutdown();
+            }
+            HostServiceState::Running
+        }
+        Err(HostServiceStartError::PortInUse(_)) => {
+            set_host_service_state(state, HostServiceState::PortBusy);
+            HostServiceState::PortBusy
+        }
+        Err(err) => {
+            eprintln!("TailCloud: could not start the 47800 Host service: {err}");
+            set_host_service_state(state, HostServiceState::Unavailable);
+            HostServiceState::Unavailable
+        }
+    }
+}
+
+fn spawn_announcer_timer(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(30));
+        let Some(state) = app.try_state::<AppState>() else {
+            break;
+        };
+        let announcer = state.host_service.lock().ok().and_then(|manager| {
+            if manager.state == HostServiceState::Running {
+                manager.announcer.clone()
+            } else {
+                None
+            }
+        });
+        if let Some(announcer) = announcer {
+            let _ = announcer.announce(AnnounceTrigger::Cycle);
+        }
+    });
+}
+
 // ---- commands ---------------------------------------------------------------------------------
 
 #[tauri::command]
@@ -205,13 +412,50 @@ fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, CommandError> {
     } else {
         "welcome"
     };
+    let host_service = ensure_host_service_state(&state);
     let tailscale_available = state.tailscale.status().is_ok();
+    let hosts = state
+        .discovery
+        .snapshot()
+        .into_iter()
+        .map(HostDto::from)
+        .collect();
     Ok(BootstrapDto {
         start_screen: start_screen.into(),
         folders: folders.into_iter().map(SharedFolderDto::from).collect(),
         settings,
         tailscale_available,
+        host_service: host_service.as_str().into(),
+        hosts,
     })
+}
+
+#[tauri::command]
+async fn discover_hosts(state: State<'_, AppState>) -> Result<Vec<HostDto>, CommandError> {
+    let discovery = state.discovery.clone();
+    let announcer = state.host_service.lock().ok().and_then(|manager| {
+        if manager.state == HostServiceState::Running {
+            manager.announcer.clone()
+        } else {
+            None
+        }
+    });
+    let hosts = tauri::async_runtime::spawn_blocking(move || discovery.on_peer_state_change())
+        .await
+        .map_err(|err| CommandError::new("discovery_failed", err.to_string()))?;
+    if let Some(announcer) = announcer {
+        std::thread::spawn(move || {
+            let _ = announcer.check_peer_state_change();
+        });
+    }
+    Ok(hosts.into_iter().map(HostDto::from).collect())
+}
+
+#[tauri::command]
+fn ensure_host_service(state: State<'_, AppState>) -> HostServiceStatusDto {
+    HostServiceStatusDto {
+        state: ensure_host_service_state(&state).as_str().into(),
+    }
 }
 
 #[tauri::command]
@@ -271,10 +515,10 @@ fn attach_folder(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<SharedFolderDto, CommandError> {
-    let store = state.store.lock().map_err(|_| lock_error())?;
-    let folder =
-        core_attach_folder(state.tailscale.as_ref(), &store, Path::new(&path)).map_err(|err| {
-            match err {
+    let folder = {
+        let store = state.store.lock().map_err(|_| lock_error())?;
+        let folder = core_attach_folder(state.tailscale.as_ref(), &store, Path::new(&path))
+            .map_err(|err| match err {
                 tailcloud_core::host::AttachError::NotADirectory(path) => {
                     CommandError::new("not_a_directory", format!("Not a folder: {path}"))
                 }
@@ -285,9 +529,12 @@ fn attach_folder(
                     CommandError::new("share_failed", err.to_string())
                 }
                 tailcloud_core::host::AttachError::Store(err) => store_error(err),
-            }
-        })?;
-    store.set_onboarding_completed(true).map_err(store_error)?;
+            })?;
+        store.set_onboarding_completed(true).map_err(store_error)?;
+        folder
+    };
+    // The Host role begins with the first Shared Folder: start 47800.
+    let _ = ensure_host_service_state(&state);
     Ok(folder.into())
 }
 
@@ -299,16 +546,21 @@ fn complete_onboarding(state: State<'_, AppState>) -> Result<(), CommandError> {
 
 #[tauri::command]
 fn remove_folder(id: String, state: State<'_, AppState>) -> Result<(), CommandError> {
-    let store = state.store.lock().map_err(|_| lock_error())?;
-    core_remove_folder(state.tailscale.as_ref(), &store, &id).map_err(|err| match err {
-        tailcloud_core::host::RemoveError::NotFound(_) => {
-            CommandError::new("not_found", "That Shared Folder is no longer listed.")
-        }
-        tailcloud_core::host::RemoveError::Tailscale(err) => {
-            CommandError::new("unshare_failed", err.to_string())
-        }
-        tailcloud_core::host::RemoveError::Store(err) => store_error(err),
-    })
+    {
+        let store = state.store.lock().map_err(|_| lock_error())?;
+        core_remove_folder(state.tailscale.as_ref(), &store, &id).map_err(|err| match err {
+            tailcloud_core::host::RemoveError::NotFound(_) => {
+                CommandError::new("not_found", "That Shared Folder is no longer listed.")
+            }
+            tailcloud_core::host::RemoveError::Tailscale(err) => {
+                CommandError::new("unshare_failed", err.to_string())
+            }
+            tailcloud_core::host::RemoveError::Store(err) => store_error(err),
+        })?;
+    }
+    // Removing the last Shared Folder ends the Host role and stops 47800.
+    let _ = ensure_host_service_state(&state);
+    Ok(())
 }
 
 #[tauri::command]
@@ -382,13 +634,27 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         None => app.path().app_data_dir()?,
     };
     let db_path = data_dir.join("tailcloud.sqlite3");
-    let store = Store::open(&db_path)?;
+    let store = Arc::new(Mutex::new(Store::open(&db_path)?));
+    let tailscale: Arc<dyn TailscaleAdapter> = Arc::new(CliTailscale::new());
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let discovery = Arc::new(Discovery::new(
+        tailscale.clone(),
+        discovery_config_from_env(),
+        clock.clone(),
+    ));
     let state = AppState {
-        store: Mutex::new(store),
-        tailscale: Arc::new(CliTailscale::new()),
+        store,
+        tailscale,
         autostart: platform::autostart_for(app.handle()),
         active_links: Arc::new(NoActiveLinks),
         quitting: AtomicBool::new(false),
+        clock,
+        discovery,
+        host_service: Mutex::new(HostServiceManager {
+            state: HostServiceState::Stopped,
+            running: None,
+            announcer: None,
+        }),
     };
     {
         let guard = state
@@ -427,6 +693,7 @@ pub fn run() {
                 eprintln!("TailCloud: tray unavailable: {err}");
             }
 
+            spawn_announcer_timer(app.handle().clone());
             smoke::start(app.handle());
             Ok(())
         })
@@ -446,6 +713,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            discover_hosts,
+            ensure_host_service,
             check_tailscale,
             check_readiness,
             choose_folder,

@@ -1,0 +1,841 @@
+//! HTTP services on port 47800: the desktop Host app service (`GET /hello`,
+//! `whois`-gated Link Request routes) and the mobile presence listener
+//! (`POST /hello`, unauthenticated).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use percent_encoding::percent_decode_str;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::clock::{iso_from_epoch, Clock};
+use crate::hello::{HelloPayload, HELLO_PATH};
+use crate::store::{LinkRequestPolicy, Store, StoredLinkRequest};
+use crate::tailscale::{TailscaleAdapter, WhoisIdentity};
+
+/// Fixed TailCloud app-service port (never auto-switched).
+pub const HOST_SERVICE_PORT: u16 = 47800;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindError {
+    PortInUse(SocketAddr),
+    Other { addr: SocketAddr, message: String },
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PortInUse(addr) => write!(f, "address already in use: {addr}"),
+            Self::Other { addr, message } => write!(f, "cannot bind {addr}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for BindError {}
+
+struct BoundListeners {
+    listeners: Vec<TcpListener>,
+    addrs: Vec<SocketAddr>,
+}
+
+fn bind_listeners(addrs: &[SocketAddr]) -> Result<BoundListeners, BindError> {
+    let mut listeners = Vec::new();
+    let mut bound = Vec::new();
+    for addr in addrs {
+        match TcpListener::bind(addr) {
+            Ok(listener) => {
+                if let Err(err) = listener.set_nonblocking(true) {
+                    return Err(BindError::Other {
+                        addr: *addr,
+                        message: err.to_string(),
+                    });
+                }
+                let local = listener.local_addr().unwrap_or(*addr);
+                listeners.push(listener);
+                bound.push(local);
+            }
+            Err(err) => {
+                drop(listeners);
+                return Err(if err.kind() == std::io::ErrorKind::AddrInUse {
+                    BindError::PortInUse(*addr)
+                } else {
+                    BindError::Other {
+                        addr: *addr,
+                        message: err.to_string(),
+                    }
+                });
+            }
+        }
+    }
+    Ok(BoundListeners {
+        listeners,
+        addrs: bound,
+    })
+}
+
+/// A running axum server on one or more bound TCP listeners.
+pub(crate) struct RunningServer {
+    addrs: Vec<SocketAddr>,
+    stop: watch::Sender<bool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RunningServer {
+    fn spawn(bound: BoundListeners, router: Router) -> Self {
+        let (stop, _) = watch::channel(false);
+        let thread_stop = stop.clone();
+        let addrs = bound.addrs.clone();
+        let thread = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                let mut tasks = Vec::new();
+                for listener in bound.listeners {
+                    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                        continue;
+                    };
+                    let app = router.clone();
+                    let mut stop_rx = thread_stop.subscribe();
+                    tasks.push(tokio::spawn(async move {
+                        let _ = axum::serve(
+                            listener,
+                            app.into_make_service_with_connect_info::<SocketAddr>(),
+                        )
+                        .with_graceful_shutdown(async move {
+                            let _ = stop_rx.changed().await;
+                        })
+                        .await;
+                    }));
+                }
+                for task in tasks {
+                    let _ = task.await;
+                }
+            });
+        });
+        Self {
+            addrs,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+
+    pub fn shutdown(mut self) {
+        let _ = self.stop.send(true);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+// ---- shared responses -------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: &'static str,
+}
+
+fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
+    (status, Json(body)).into_response()
+}
+
+fn error_response(status: StatusCode, code: &'static str) -> Response {
+    json_response(status, &ErrorBody { error: code })
+}
+
+fn forbidden() -> Response {
+    error_response(StatusCode::FORBIDDEN, "forbidden")
+}
+
+// ---- Host app service -------------------------------------------------------------------------
+
+pub struct HostServiceConfig {
+    pub bind_addrs: Vec<SocketAddr>,
+    pub hello: HelloPayload,
+    pub tailscale: Arc<dyn TailscaleAdapter>,
+    pub store: Arc<Mutex<Store>>,
+    pub clock: Arc<dyn Clock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostServiceStartError {
+    PortInUse(SocketAddr),
+    Bind { addr: SocketAddr, message: String },
+    InvalidHello(String),
+    NoAddresses,
+}
+
+impl fmt::Display for HostServiceStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PortInUse(addr) => write!(f, "port in use on {addr}"),
+            Self::Bind { addr, message } => write!(f, "cannot bind {addr}: {message}"),
+            Self::InvalidHello(message) => write!(f, "invalid hello payload: {message}"),
+            Self::NoAddresses => write!(f, "no bind addresses for the Host service"),
+        }
+    }
+}
+
+impl std::error::Error for HostServiceStartError {}
+
+impl From<BindError> for HostServiceStartError {
+    fn from(value: BindError) -> Self {
+        match value {
+            BindError::PortInUse(addr) => Self::PortInUse(addr),
+            BindError::Other { addr, message } => Self::Bind { addr, message },
+        }
+    }
+}
+
+struct HostServiceInner {
+    hello: HelloPayload,
+    tailscale: Arc<dyn TailscaleAdapter>,
+    store: Arc<Mutex<Store>>,
+    clock: Arc<dyn Clock>,
+}
+
+/// Handle to a running 47800 Host app service.
+pub struct RunningHostService {
+    server: RunningServer,
+    _inner: Arc<HostServiceInner>,
+}
+
+impl RunningHostService {
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        self.server.local_addrs()
+    }
+
+    pub fn shutdown(self) {
+        self.server.shutdown();
+    }
+}
+
+/// Binds the Host app service to every address in `config.bind_addrs` and
+/// serves `GET /tailcloud/v1/hello` plus the `whois`-gated Link Request
+/// routes. Binding fails without auto-switching ports.
+pub fn start_host_service(
+    config: HostServiceConfig,
+) -> Result<RunningHostService, HostServiceStartError> {
+    config
+        .hello
+        .validate_host()
+        .map_err(|err| HostServiceStartError::InvalidHello(err.to_string()))?;
+    if config.bind_addrs.is_empty() {
+        return Err(HostServiceStartError::NoAddresses);
+    }
+    let bound = bind_listeners(&config.bind_addrs)?;
+    let inner = Arc::new(HostServiceInner {
+        hello: config.hello,
+        tailscale: config.tailscale,
+        store: config.store,
+        clock: config.clock,
+    });
+    let router: Router = Router::new()
+        .fallback(host_dispatch)
+        .with_state(inner.clone());
+    let server = RunningServer::spawn(bound, router);
+    Ok(RunningHostService {
+        server,
+        _inner: inner,
+    })
+}
+
+struct CallerAuth {
+    login_name: String,
+}
+
+/// Membership rule for the 47800 service: the TCP source must resolve through
+/// `whois`, must not be a tagged device (non-empty `Node.Tags`), and its user
+/// ID must be a member in the Host's own tailnet `User` map from `status`
+/// (which rejects shared-in guests from another tailnet). Client-supplied
+/// headers are never consulted. Any failure fails closed.
+fn authenticate(state: &HostServiceInner, source_ip: &str) -> Result<CallerAuth, Response> {
+    let identity: WhoisIdentity = state.tailscale.whois(source_ip).map_err(|_| forbidden())?;
+    if !identity.node_tags.is_empty() {
+        return Err(forbidden());
+    }
+    if identity.login_name.is_empty() {
+        return Err(forbidden());
+    }
+    let status = state.tailscale.status().map_err(|_| forbidden())?;
+    if !status.is_member_user(identity.user_id.as_deref()) {
+        return Err(forbidden());
+    }
+    Ok(CallerAuth {
+        login_name: identity.login_name,
+    })
+}
+
+async fn host_dispatch(
+    State(state): State<Arc<HostServiceInner>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+
+    // The only unauthenticated Host route.
+    if method == Method::GET && path == HELLO_PATH {
+        return json_response(StatusCode::OK, &state.hello);
+    }
+
+    // Every other 47800 route is whois-gated first (including unknown paths).
+    let caller = match authenticate(&state, &peer.ip().to_string()) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+
+    const POLICY_PREFIX: &str = "/tailcloud/v1/link-requests/policy/";
+    const REQUESTS_PATH: &str = "/tailcloud/v1/link-requests";
+
+    if let Some(raw_segment) = path.strip_prefix(POLICY_PREFIX) {
+        if method != Method::GET {
+            return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+        }
+        return handle_policy_read(&state, raw_segment);
+    }
+
+    if path == REQUESTS_PATH {
+        return match method {
+            Method::GET => handle_list_requests(&state, &caller),
+            Method::POST => handle_submit_request(&state, &caller, request).await,
+            _ => error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+        };
+    }
+
+    error_response(StatusCode::NOT_FOUND, "not_found")
+}
+
+fn folder_exists(store: &Store, shared_folder_id: &str) -> Result<bool, crate::store::StoreError> {
+    Ok(store
+        .shared_folders()?
+        .iter()
+        .any(|folder| folder.share_name == shared_folder_id))
+}
+
+fn handle_policy_read(state: &HostServiceInner, raw_segment: &str) -> Response {
+    if raw_segment.is_empty() || raw_segment.contains('/') {
+        return error_response(StatusCode::NOT_FOUND, "not_found");
+    }
+    let decoded = match percent_decode_str(raw_segment).decode_utf8() {
+        Ok(value) => value.into_owned(),
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_shared_folder_id"),
+    };
+    if decoded.contains('/') {
+        return error_response(StatusCode::NOT_FOUND, "not_found");
+    }
+    let store = match state.store.lock() {
+        Ok(store) => store,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_unavailable"),
+    };
+    match folder_exists(&store, &decoded) {
+        Ok(true) => {}
+        Ok(false) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+    match store.link_request_policy(&decoded) {
+        Ok(policy) => json_response(StatusCode::OK, &policy),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkRequestSubmission {
+    shared_folder_id: String,
+    target: String,
+    kind: String,
+    #[serde(default)]
+    expiry_days: Option<u32>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DeniedResponse {
+    granted: bool,
+    reason: &'static str,
+    message: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Denial {
+    RequestsDisabled,
+    KindNotAllowed,
+    ExpiryExceedsMax,
+    PasswordRequired,
+}
+
+impl Denial {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::RequestsDisabled => "requests_disabled",
+            Self::KindNotAllowed => "kind_not_allowed",
+            Self::ExpiryExceedsMax => "expiry_exceeds_max",
+            Self::PasswordRequired => "password_required",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::RequestsDisabled => "Link requests are off for this Shared Folder.",
+            Self::KindNotAllowed => "That link kind is not allowed for this Shared Folder.",
+            Self::ExpiryExceedsMax => "That expiry is longer than this Shared Folder allows.",
+            Self::PasswordRequired => "This Shared Folder requires a password for link requests.",
+        }
+    }
+
+    fn response(self) -> Response {
+        json_response(
+            StatusCode::OK,
+            &DeniedResponse {
+                granted: false,
+                reason: self.reason(),
+                message: self.message(),
+            },
+        )
+    }
+}
+
+fn evaluate_policy(
+    policy: &LinkRequestPolicy,
+    submission: &LinkRequestSubmission,
+) -> Result<(), Denial> {
+    if !policy.requests_enabled {
+        return Err(Denial::RequestsDisabled);
+    }
+    if !policy
+        .allowed_kinds
+        .iter()
+        .any(|kind| kind == &submission.kind)
+    {
+        return Err(Denial::KindNotAllowed);
+    }
+    match policy.max_expiry_days {
+        Some(max_days) => match submission.expiry_days {
+            Some(days) if days >= 1 && days <= max_days => {}
+            _ => return Err(Denial::ExpiryExceedsMax),
+        },
+        None => {
+            if submission.expiry_days == Some(0) {
+                return Err(Denial::ExpiryExceedsMax);
+            }
+        }
+    }
+    if policy.password_required
+        && !submission
+            .password
+            .as_deref()
+            .is_some_and(|password| !password.is_empty())
+    {
+        return Err(Denial::PasswordRequired);
+    }
+    Ok(())
+}
+
+fn valid_relative_target(target: &str) -> bool {
+    !target.is_empty()
+        && !target.contains('\0')
+        && !target.starts_with('/')
+        && !target.starts_with('\\')
+        && !target
+            .split(['/', '\\'])
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareLinkView {
+    token: String,
+    path: String,
+    kind: String,
+    shared_folder_id: String,
+    target: String,
+    expiry_days: Option<u32>,
+    status: String,
+    expires_at: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkRequestView {
+    id: String,
+    shared_folder_id: String,
+    target: String,
+    kind: String,
+    expiry_days: Option<u32>,
+    password_set: bool,
+    status: String,
+    created_at: String,
+    expires_at: Option<String>,
+    requested_by: String,
+    /// Stub Share Link view for #23/#27: `path` is `/s/<token>`; the public
+    /// Funnel base URL and password hash storage arrive with the Share Links
+    /// ticket.
+    share_link: ShareLinkView,
+}
+
+#[derive(Serialize)]
+struct GrantedResponse {
+    granted: bool,
+    request: LinkRequestView,
+}
+
+#[derive(Serialize)]
+struct LinkRequestListResponse {
+    requests: Vec<LinkRequestView>,
+}
+
+fn request_status(record: &StoredLinkRequest, now: i64) -> &'static str {
+    if record.revoked {
+        "revoked"
+    } else if record.expires_at.is_some_and(|expires| expires <= now) {
+        "expired"
+    } else {
+        "active"
+    }
+}
+
+fn request_view(record: &StoredLinkRequest, now: i64) -> LinkRequestView {
+    let status = request_status(record, now).to_string();
+    let expires_at = record.expires_at.map(iso_from_epoch);
+    LinkRequestView {
+        id: record.id.clone(),
+        shared_folder_id: record.shared_folder_id.clone(),
+        target: record.target.clone(),
+        kind: record.kind.clone(),
+        expiry_days: record.expiry_days,
+        password_set: record.password_set,
+        status: status.clone(),
+        created_at: iso_from_epoch(record.created_at),
+        expires_at: expires_at.clone(),
+        requested_by: record.requested_by.clone(),
+        share_link: ShareLinkView {
+            token: record.token.clone(),
+            path: format!("/s/{}", record.token),
+            kind: record.kind.clone(),
+            shared_folder_id: record.shared_folder_id.clone(),
+            target: record.target.clone(),
+            expiry_days: record.expiry_days,
+            status,
+            expires_at,
+        },
+    }
+}
+
+const BASE64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url_no_pad(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let value = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(BASE64URL_ALPHABET[((value >> 18) & 63) as usize] as char);
+        out.push(BASE64URL_ALPHABET[((value >> 12) & 63) as usize] as char);
+        out.push(BASE64URL_ALPHABET[((value >> 6) & 63) as usize] as char);
+        out.push(BASE64URL_ALPHABET[(value & 63) as usize] as char);
+    }
+    match remainder {
+        [first] => {
+            let value = u32::from(*first) << 16;
+            out.push(BASE64URL_ALPHABET[((value >> 18) & 63) as usize] as char);
+            out.push(BASE64URL_ALPHABET[((value >> 12) & 63) as usize] as char);
+        }
+        [first, second] => {
+            let value = (u32::from(*first) << 16) | (u32::from(*second) << 8);
+            out.push(BASE64URL_ALPHABET[((value >> 18) & 63) as usize] as char);
+            out.push(BASE64URL_ALPHABET[((value >> 12) & 63) as usize] as char);
+            out.push(BASE64URL_ALPHABET[((value >> 6) & 63) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+fn random_token(bytes: usize) -> Result<String, ()> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::fill(&mut buffer).map_err(|_| ())?;
+    Ok(base64url_no_pad(&buffer))
+}
+
+async fn handle_submit_request(
+    state: &HostServiceInner,
+    caller: &CallerAuth,
+    request: Request,
+) -> Response {
+    let body = match axum::body::to_bytes(request.into_body(), 64 * 1024).await {
+        Ok(body) => body,
+        Err(_) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
+    };
+    let submission: LinkRequestSubmission = match serde_json::from_slice(&body) {
+        Ok(submission) => submission,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_request"),
+    };
+    if !valid_relative_target(&submission.target) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_target");
+    }
+    if submission.expiry_days == Some(0) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_expiry");
+    }
+
+    let store = match state.store.lock() {
+        Ok(store) => store,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_unavailable"),
+    };
+    match folder_exists(&store, &submission.shared_folder_id) {
+        Ok(true) => {}
+        Ok(false) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+    let policy = match store.link_request_policy(&submission.shared_folder_id) {
+        Ok(policy) => policy,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    if let Err(denial) = evaluate_policy(&policy, &submission) {
+        return denial.response();
+    }
+
+    let now = state.clock.now_epoch_secs();
+    let expires_at = submission
+        .expiry_days
+        .map(|days| now + i64::from(days) * 86_400);
+    let Ok(token) = random_token(16) else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "random_unavailable");
+    };
+    let Ok(suffix) = random_token(8) else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "random_unavailable");
+    };
+    let record = StoredLinkRequest {
+        id: format!("lr_{suffix}"),
+        shared_folder_id: submission.shared_folder_id,
+        target: submission.target,
+        kind: submission.kind,
+        expiry_days: submission.expiry_days,
+        password_set: submission
+            .password
+            .as_deref()
+            .is_some_and(|password| !password.is_empty()),
+        requested_by: caller.login_name.clone(),
+        token,
+        created_at: now,
+        expires_at,
+        revoked: false,
+    };
+    if store.insert_link_request(&record).is_err() {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    }
+    json_response(
+        StatusCode::OK,
+        &GrantedResponse {
+            granted: true,
+            request: request_view(&record, now),
+        },
+    )
+}
+
+fn handle_list_requests(state: &HostServiceInner, caller: &CallerAuth) -> Response {
+    let store = match state.store.lock() {
+        Ok(store) => store,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_unavailable"),
+    };
+    let records = match store.link_requests_for(&caller.login_name) {
+        Ok(records) => records,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    let now = state.clock.now_epoch_secs();
+    let requests = records
+        .iter()
+        .map(|record| request_view(record, now))
+        .collect();
+    json_response(StatusCode::OK, &LinkRequestListResponse { requests })
+}
+
+// ---- Mobile listener --------------------------------------------------------------------------
+
+pub struct MobileListenerConfig {
+    pub bind_addr: SocketAddr,
+    pub clock: Arc<dyn Clock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MobileListenerStartError {
+    PortInUse(SocketAddr),
+    Bind { addr: SocketAddr, message: String },
+}
+
+impl fmt::Display for MobileListenerStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PortInUse(addr) => write!(f, "address already in use: {addr}"),
+            Self::Bind { addr, message } => write!(f, "cannot bind {addr}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for MobileListenerStartError {}
+
+impl From<BindError> for MobileListenerStartError {
+    fn from(value: BindError) -> Self {
+        match value {
+            BindError::PortInUse(addr) => Self::PortInUse(addr),
+            BindError::Other { addr, message } => Self::Bind { addr, message },
+        }
+    }
+}
+
+/// A Host announced to the mobile listener, with the pinned node id seam.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncedHost {
+    pub magic_dns_name: String,
+    pub node_id: String,
+    pub pinned_node_id: String,
+    pub pending_node_id: Option<String>,
+    pub display_name: String,
+    pub last_seen: i64,
+}
+
+struct MobileState {
+    hosts: Mutex<BTreeMap<String, AnnouncedHost>>,
+    clock: Arc<dyn Clock>,
+}
+
+/// Mobile Client listener on port 47800 (or a loopback test address).
+pub struct MobileListener {
+    state: Arc<MobileState>,
+    server: RunningServer,
+}
+
+impl MobileListener {
+    pub fn start(config: MobileListenerConfig) -> Result<Self, MobileListenerStartError> {
+        let bound = bind_listeners(&[config.bind_addr])?;
+        let state = Arc::new(MobileState {
+            hosts: Mutex::new(BTreeMap::new()),
+            clock: config.clock,
+        });
+        let router: Router = Router::new()
+            .fallback(mobile_dispatch)
+            .with_state(state.clone());
+        let server = RunningServer::spawn(bound, router);
+        Ok(Self { state, server })
+    }
+
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        self.server.local_addrs()
+    }
+
+    pub fn shutdown(self) {
+        self.server.shutdown();
+    }
+
+    /// Current announcements (sorted by MagicDNS name).
+    pub fn announced_hosts(&self) -> Vec<AnnouncedHost> {
+        self.state
+            .hosts
+            .lock()
+            .map(|hosts| hosts.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Confirms a pending node-id change for a Host, pinning the new node id.
+    /// Returns the newly pinned node id when a change was pending.
+    pub fn confirm_node_change(&self, magic_dns_name: &str) -> Option<String> {
+        let key = magic_dns_name.trim_end_matches('.').to_ascii_lowercase();
+        let mut hosts = self.state.hosts.lock().ok()?;
+        let entry = hosts.get_mut(&key)?;
+        let pending = entry.pending_node_id.take()?;
+        entry.pinned_node_id = pending.clone();
+        Some(pending)
+    }
+
+    /// Rejects a pending node-id change, keeping the first-pinned node id.
+    pub fn reject_node_change(&self, magic_dns_name: &str) -> bool {
+        let key = magic_dns_name.trim_end_matches('.').to_ascii_lowercase();
+        let Ok(mut hosts) = self.state.hosts.lock() else {
+            return false;
+        };
+        hosts
+            .get_mut(&key)
+            .is_some_and(|entry| entry.pending_node_id.take().is_some())
+    }
+}
+
+#[derive(Serialize)]
+struct OkBody {
+    ok: bool,
+}
+
+async fn mobile_dispatch(State(state): State<Arc<MobileState>>, request: Request) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    if path != HELLO_PATH {
+        return error_response(StatusCode::NOT_FOUND, "not_found");
+    }
+    if method != Method::POST {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    }
+    let body = match axum::body::to_bytes(request.into_body(), 16 * 1024).await {
+        Ok(body) => body,
+        Err(_) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
+    };
+    let text = match std::str::from_utf8(&body) {
+        Ok(text) => text,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_hello"),
+    };
+    let hello = match HelloPayload::from_json(text) {
+        Ok(hello) => hello,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_hello"),
+    };
+    let normalized_name = hello.normalized_magic_dns_name();
+    let key = normalized_name.to_ascii_lowercase();
+    let now = state.clock.now_epoch_secs();
+    let Ok(mut hosts) = state.hosts.lock() else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "listener_unavailable");
+    };
+    match hosts.get_mut(&key) {
+        None => {
+            hosts.insert(
+                key,
+                AnnouncedHost {
+                    magic_dns_name: normalized_name,
+                    node_id: hello.node_id.clone(),
+                    pinned_node_id: hello.node_id,
+                    pending_node_id: None,
+                    display_name: hello.display_name,
+                    last_seen: now,
+                },
+            );
+        }
+        Some(entry) => {
+            entry.last_seen = now;
+            if hello.node_id == entry.pinned_node_id {
+                entry.pending_node_id = None;
+                entry.display_name = hello.display_name;
+            } else {
+                entry.pending_node_id = Some(hello.node_id);
+            }
+        }
+    }
+    json_response(StatusCode::OK, &OkBody { ok: true })
+}
