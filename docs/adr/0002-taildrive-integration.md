@@ -12,7 +12,7 @@ TailCloud's tailnet file access is built on Tailscale Taildrive: the app uses it
 
 - Host (sharing) is desktop-only: Windows, macOS and Linux; iOS and Android are clients only. Shared-in devices from another tailnet cannot access Taildrive. The guided policy snippet grants only `autogroup:member` -> `autogroup:self`; an admin who explicitly grants tagged devices is outside TailCloud's enforcement.
 - Plain HTTP inside the WireGuard tunnel; the app needs the iOS ATS exception and Android cleartext opt-in for `100.100.100.100`. iOS returns HTTP 403 to plain HTTP clients unless the exception is set.
-- Share names are lowercased with anything outside the Taildrive alphabet (a–z, `_`, spaces, `()`) replaced by `_`; collisions are resolved by the app.
+- Share names are lowercased with anything outside the Taildrive alphabet (a–z, 0–9, `_`, spaces, `()`) replaced by `_`; collisions are resolved by the app with `(1)`, `(2)`, … suffixes.
 - A Host cannot see its own machine folder in its own Taildrive view; discovery of hosts and machines is the separate discovery design.
 - Taildrive is alpha; no published performance numbers. Policy edits need a tailnet Owner/Admin (admin console); the app never edits policy.
 - Unavailable states: Tailscale off → banner; attrs missing or Tailscale < 1.64 → guided policy step with Recheck; Taildrive unreachable → error with Retry and no fallback transport; a missing share → marked unavailable, never auto-deleted. Because the Host cannot read tailnet grants from its own CapMap, a missing `tailscale.com/cap/drive` grant surfaces on the Client as an explicit Taildrive access/denied error with a policy hint, never a silent empty folder list. No offline cache in v1.
