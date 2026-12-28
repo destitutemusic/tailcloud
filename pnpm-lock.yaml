@@ -187,6 +187,15 @@ importers:
 
   apps/tailcloud:
     dependencies:
+      '@fontsource/archivo':
+        specifier: ^6.0.1
+        version: 6.0.1
+      '@fontsource/ibm-plex-mono':
+        specifier: ^6.0.1
+        version: 6.0.1
+      '@fontsource/newsreader':
+        specifier: ^6.0.1
+        version: 6.0.1
       '@tauri-apps/api':
         specifier: ^2.13.0
         version: 2.13.0
@@ -390,6 +399,15 @@ packages:
     peerDependenciesMeta:
       '@noble/hashes':
         optional: true
+
+  '@fontsource/archivo@6.0.1':
+    resolution: {integrity: sha512-M9Qwyxxm6uIOa6KEyoBc//WXbjFCpbagTEfuR0693RCtyUji16eS1s7Pe/BDQW+lo9glTUIjtP97hUbQlrd0KA==}
+
+  '@fontsource/ibm-plex-mono@6.0.1':
+    resolution: {integrity: sha512-toZqdB27XPNgxVFgI9Tb+plJW+bYpppIKFObbFZCG31Vf5RC3e5xvRK1n7vxTTVGf3Z7qfHvFmTZ/GaawWpY5w==}
+
+  '@fontsource/newsreader@6.0.1':
+    resolution: {integrity: sha512-aW5ALT2fLUME1KoiXQx4g1MN8/Hwk51wB6FpXwnIUOwmgNpoDuPFN1PFHzwlnz73wR7T62/x/vQ5Obbw+ITY1A==}
 
   '@humanfs/core@0.19.2':
     resolution: {integrity: sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA==}
@@ -1818,6 +1836,12 @@ snapshots:
       levn: 0.4.1
 
   '@exodus/bytes@1.16.0': {}
+
+  '@fontsource/archivo@6.0.1': {}
+
+  '@fontsource/ibm-plex-mono@6.0.1': {}
+
+  '@fontsource/newsreader@6.0.1': {}
 
   '@humanfs/core@0.19.2':
     dependencies:

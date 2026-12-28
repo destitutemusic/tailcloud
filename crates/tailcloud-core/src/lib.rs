@@ -3,13 +3,11 @@
 //! Everything substantive lives behind this crate: the Tailscale adapter,
 //! the host file service, host discovery, the Taildrive WebDAV client and the
 //! public link server. The desktop and mobile apps are thin shells over it.
-//!
-//! This is the v1 skeleton: the public module layout is fixed up front and
-//! each module is filled in by its own ticket.
 
 pub mod discovery;
 pub mod host;
 pub mod links;
+pub mod store;
 pub mod taildrive;
 pub mod tailscale;
 

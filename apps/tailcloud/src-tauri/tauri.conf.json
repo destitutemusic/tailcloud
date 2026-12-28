@@ -13,10 +13,10 @@
     "windows": [
       {
         "title": "TailCloud",
-        "width": 960,
-        "height": 680,
-        "minWidth": 720,
-        "minHeight": 540,
+        "width": 980,
+        "height": 640,
+        "minWidth": 880,
+        "minHeight": 620,
         "resizable": true
       }
     ],
