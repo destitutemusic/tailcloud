@@ -1,7 +1,9 @@
-import type { SharedFolder } from "../lib/bridge";
+import type { HostInfo, SharedFolder } from "../lib/bridge";
+import { HostsList } from "./HostsList";
 
 interface HomeScreenProps {
   folders: SharedFolder[];
+  hosts: HostInfo[];
   onAttach: () => void;
   onRemove: (folder: SharedFolder) => void;
   attachingFolderName: string | null;
@@ -11,6 +13,7 @@ interface HomeScreenProps {
 
 export function HomeScreen({
   folders,
+  hosts,
   onAttach,
   onRemove,
   attachingFolderName,
@@ -100,13 +103,17 @@ export function HomeScreen({
           <h2 id="other-hosts-heading">Other hosts</h2>
           <span className="meta">DISCOVERED</span>
         </div>
-        <div className="empty">
-          <div className="empty-title">No other TailCloud Devices found</div>
-          <div className="empty-body">
-            TailCloud finds Hosts automatically on your Tailnet. If none
-            appear, check Tailscale ACLs or a firewall blocking port 47800.
+        {hosts.length === 0 ? (
+          <div className="empty">
+            <div className="empty-title">No other TailCloud Devices found</div>
+            <div className="empty-body">
+              TailCloud finds Hosts automatically on your Tailnet. If none
+              appear, check Tailscale ACLs or a firewall blocking port 47800.
+            </div>
           </div>
-        </div>
+        ) : (
+          <HostsList hosts={hosts} />
+        )}
       </section>
     </>
   );

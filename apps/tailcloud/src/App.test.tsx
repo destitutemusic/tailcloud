@@ -3,11 +3,14 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import type { Bootstrap, Readiness, SharedFolder } from "./lib/bridge";
+import type { Bootstrap, HostInfo, Readiness, SharedFolder } from "./lib/bridge";
 import {
   ADMIN_POLICY_URL,
   ATTACH_ERROR_COPY,
   POLICY_SNIPPET,
+  PORT_BUSY_BODY,
+  PORT_BUSY_FOOT,
+  PORT_BUSY_TITLE,
   REMOVE_ERROR_COPY,
   TAILSCALE_DOWNLOAD_URL,
 } from "./lib/constants";
@@ -36,20 +39,38 @@ function bootstrap(overrides: Partial<Bootstrap> = {}): Bootstrap {
     folders: [],
     settings: { launchAtLogin: true, alertsEnabled: true },
     tailscaleAvailable: false,
+    hostService: "stopped",
+    hosts: [],
     ...overrides,
   };
 }
 
 const ready: Readiness = { state: "ready", version: "1.104.7" };
 
+const defaultHandlers: Record<string, Handler> = {
+  discover_hosts: () => [],
+  ensure_host_service: () => ({ state: "stopped" }),
+};
+
 function mockInvoke(handlers: Record<string, Handler>) {
   mockedInvoke.mockImplementation(async (command: string, args?: unknown) => {
-    const handler = handlers[command];
+    const handler = handlers[command] ?? defaultHandlers[command];
     if (!handler) {
       throw new Error(`Unexpected command: ${command}`);
     }
     return handler(args as Record<string, unknown> | undefined);
   });
+}
+
+function hostInfo(overrides: Partial<HostInfo> = {}): HostInfo {
+  return {
+    nodeId: "n-peer",
+    displayName: "Peer Host",
+    magicDnsName: "peer-host.example.ts.net",
+    online: true,
+    lastSeen: Math.floor(Date.now() / 1000),
+    ...overrides,
+  };
 }
 
 function callsTo(command: string) {
@@ -615,5 +636,223 @@ describe("Settings, tray, and Quit warning seam", () => {
     expect(
       screen.getByRole("switch", { name: "Launch at login" }),
     ).toHaveAttribute("aria-checked", "true");
+  });
+});
+
+describe("Devices discovery, Other hosts, rail and port 47800 busy", () => {
+  const seededHome = () =>
+    bootstrap({
+      startScreen: "home",
+      folders: [folder()],
+      tailscaleAvailable: true,
+      hostService: "running",
+    });
+
+  it("lists discovered Hosts as Online/Offline with last seen and Refresh", async () => {
+    const user = userEvent.setup();
+    const now = Math.floor(Date.now() / 1000);
+    const refreshDeferred = deferred<HostInfo[]>();
+    let discoverCalls = 0;
+    mockInvoke({
+      bootstrap: () => seededHome(),
+      discover_hosts: () => {
+        discoverCalls += 1;
+        if (discoverCalls === 2) return refreshDeferred.promise;
+        if (discoverCalls >= 3) {
+          return [
+            hostInfo({ nodeId: "n-a", displayName: "Peer A", online: true }),
+            hostInfo({
+              nodeId: "n-c",
+              displayName: "Peer C",
+              magicDnsName: "peer-c.example.ts.net",
+              online: false,
+              lastSeen: now - 300,
+            }),
+          ];
+        }
+        return [];
+      },
+    });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Home" });
+
+    await user.click(screen.getByRole("button", { name: /Devices/ }));
+    expect(
+      await screen.findByText("Looking for Hosts on your Tailnet…"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Devices" }),
+    ).toBeInTheDocument();
+
+    refreshDeferred.resolve([
+      hostInfo({ nodeId: "n-a", displayName: "Peer A", online: true }),
+      hostInfo({
+        nodeId: "n-b",
+        displayName: "Peer B",
+        magicDnsName: "peer-b.example.ts.net",
+        online: false,
+        lastSeen: now - 720,
+      }),
+    ]);
+    expect(await screen.findByText("Peer A")).toBeInTheDocument();
+    expect(screen.getByText("Hosts on your Tailnet")).toBeInTheDocument();
+    expect(screen.getByText("2 FOUND")).toBeInTheDocument();
+    const onlineRow = screen.getByRole("listitem", { name: /Peer A/ });
+    expect(within(onlineRow).getByText("Online")).toBeInTheDocument();
+    expect(within(onlineRow).getByRole("button", { name: "Open" })).toBeDisabled();
+    const offlineRow = screen.getByRole("listitem", { name: /Peer B/ });
+    expect(within(offlineRow).getByText("Offline")).toBeInTheDocument();
+    expect(
+      within(offlineRow).getByText("Offline · last seen 12 minutes ago"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Browsing needs the Host reachable. Files are not cached offline.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("Peer C")).toBeInTheDocument();
+    expect(discoverCalls).toBe(3);
+  });
+
+  it("shows the empty Devices state with the brief copy and Refresh", async () => {
+    const user = userEvent.setup();
+    mockInvoke({
+      bootstrap: () => seededHome(),
+      discover_hosts: () => [],
+    });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Home" });
+    await user.click(screen.getByRole("button", { name: /Devices/ }));
+
+    expect(await screen.findByText("No Hosts found")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "TailCloud finds Hosts automatically on your Tailnet. If none appear, check that Tailscale ACLs or a firewall aren't blocking port 47800.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Browsing needs the Host reachable. Files are not cached offline.",
+      ),
+    ).toBeInTheDocument();
+    const refreshButtons = screen.getAllByRole("button", { name: "Refresh" });
+    expect(refreshButtons.length).toBeGreaterThanOrEqual(1);
+    await user.click(refreshButtons[refreshButtons.length - 1]);
+    await waitFor(() =>
+      expect(callsTo("discover_hosts").length).toBeGreaterThanOrEqual(3),
+    );
+  });
+
+  it("shows discovered Hosts in Home's Other hosts section", async () => {
+    mockInvoke({
+      bootstrap: () => seededHome(),
+      discover_hosts: () => [
+        hostInfo({ nodeId: "n-a", displayName: "Peer A", online: true }),
+      ],
+    });
+    render(<App />);
+    expect(await screen.findByText("Peer A")).toBeInTheDocument();
+    expect(screen.queryByText("No other TailCloud Devices found")).not.toBeInTheDocument();
+    expect(screen.getByText("Other hosts")).toBeInTheDocument();
+  });
+
+  it("orders the rail by Host role: Shared Folders first, then Devices; Devices first when none", async () => {
+    mockInvoke({ bootstrap: () => seededHome() });
+    const first = render(<App />);
+    await screen.findByRole("heading", { name: "Home" });
+    const labelOrder = () =>
+      screen
+        .getAllByRole("button")
+        .map((button) => button.textContent ?? "")
+        .filter((text) => /Home|Shared folders|Devices|Settings/.test(text));
+    const withFolders = labelOrder();
+    expect(withFolders.findIndex((text) => text.includes("Home"))).toBeLessThan(
+      withFolders.findIndex((text) => text.includes("Devices")),
+    );
+    first.unmount();
+
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [],
+          tailscaleAvailable: true,
+          hostService: "stopped",
+        }),
+    });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Home" });
+    const withoutFolders = labelOrder();
+    expect(
+      withoutFolders.findIndex((text) => text.includes("Devices")),
+    ).toBeLessThan(
+      withoutFolders.findIndex((text) => text.includes("Shared folders")),
+    );
+  });
+
+  it("shows the port-47800-busy blocking screen with exact copy and Recheck", async () => {
+    const user = userEvent.setup();
+    const firstRecheck = deferred<{ state: string }>();
+    let ensureCalls = 0;
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [folder()],
+          tailscaleAvailable: true,
+          hostService: "port_busy",
+        }),
+      ensure_host_service: () => {
+        ensureCalls += 1;
+        if (ensureCalls === 1) return firstRecheck.promise;
+        return { state: "running" };
+      },
+    });
+    render(<App />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: PORT_BUSY_TITLE }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(PORT_BUSY_BODY)).toBeInTheDocument();
+    expect(screen.getByText(PORT_BUSY_FOOT)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Home" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Recheck" }));
+    expect(await screen.findByText("Checking port 47800…")).toBeInTheDocument();
+    firstRecheck.resolve({ state: "port_busy" });
+    expect(
+      await screen.findByText("Port 47800 is still in use."),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Recheck" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Home" }),
+    ).toBeInTheDocument();
+    expect(ensureCalls).toBe(2);
+  });
+
+  it("routes to the port-busy screen when attaching a folder hits a busy port", async () => {
+    const user = userEvent.setup();
+    mockInvoke({
+      bootstrap: () => bootstrap(),
+      check_tailscale: () => ({ available: true, state: "connected" }),
+      check_readiness: () => ready,
+      choose_folder: () => "/home/user/Documents",
+      attach_folder: () => folder(),
+      ensure_host_service: () => ({ state: "port_busy" }),
+    });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Get started" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Choose folder…" }),
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: PORT_BUSY_TITLE }),
+    ).toBeInTheDocument();
+    expect(callsTo("attach_folder")).toHaveLength(1);
+    expect(callsTo("ensure_host_service")).toHaveLength(1);
   });
 });

@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { AttachScreen } from "./components/AttachScreen";
+import { DevicesScreen } from "./components/DevicesScreen";
 import { HomeScreen } from "./components/HomeScreen";
 import { PolicyStepScreen, type PolicyRequirement } from "./components/PolicyStepScreen";
+import { PortBusyScreen } from "./components/PortBusyScreen";
 import { QuitWarningDialog } from "./components/QuitWarningDialog";
 import { RemoveFolderDialog } from "./components/RemoveFolderDialog";
 import { SettingsScreen } from "./components/SettingsScreen";
@@ -11,6 +13,7 @@ import { WelcomeScreen } from "./components/WelcomeScreen";
 import {
   api,
   isCommandError,
+  type HostInfo,
   type QuitWarning,
   type Readiness,
   type Settings,
@@ -31,7 +34,9 @@ type Screen =
   | "tailscale-required"
   | "attach"
   | "policy"
+  | "port-busy"
   | "home"
+  | "devices"
   | "settings";
 
 type PolicyOrigin = "onboarding" | "home";
@@ -56,6 +61,11 @@ export default function App() {
     launchAtLogin: true,
     alertsEnabled: true,
   });
+  const [hosts, setHosts] = useState<HostInfo[]>([]);
+  const [hostsLoading, setHostsLoading] = useState(false);
+  const [portBusyChecking, setPortBusyChecking] = useState(false);
+  const [portBusyFailed, setPortBusyFailed] = useState(false);
+
   const [tailscaleAvailable, setTailscaleAvailable] = useState(false);
   const [tailscaleState, setTailscaleState] = useState("missing");
   const [checkingTailscale, setCheckingTailscale] = useState(false);
@@ -80,6 +90,18 @@ export default function App() {
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [quitWarning, setQuitWarning] = useState<QuitWarning | null>(null);
 
+  const refreshHosts = async (showLoading: boolean) => {
+    if (showLoading) setHostsLoading(true);
+    try {
+      const next = await api.discoverHosts();
+      setHosts(next);
+    } catch {
+      // Keep the previous list if discovery could not run right now.
+    } finally {
+      if (showLoading) setHostsLoading(false);
+    }
+  };
+
   useEffect(() => {
     let active = true;
     api
@@ -90,7 +112,19 @@ export default function App() {
         setSettings(data.settings);
         setTailscaleAvailable(data.tailscaleAvailable);
         setTailscaleState(data.tailscaleAvailable ? "connected" : "missing");
-        setScreen(data.startScreen);
+        setHosts(data.hosts);
+        setPortBusyFailed(false);
+        if (data.hostService === "port_busy") {
+          setScreen("port-busy");
+        } else {
+          setScreen(data.startScreen);
+        }
+        void api
+          .discoverHosts()
+          .then((next) => {
+            if (active) setHosts(next);
+          })
+          .catch(() => {});
       })
       .catch(() => {
         if (active) setScreen("welcome");
@@ -99,6 +133,18 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  const loaded = screen !== "loading";
+  useEffect(() => {
+    if (!loaded) return;
+    const timer = window.setInterval(() => {
+      void api
+        .discoverHosts()
+        .then((next) => setHosts(next))
+        .catch(() => {});
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [loaded]);
 
   const checkTailscale = async (): Promise<TailscaleCheck | null> => {
     try {
@@ -147,11 +193,52 @@ export default function App() {
     if (result?.available) {
       setTailscaleAvailable(true);
       setTailscaleState(result.state);
+      const service = await api.ensureHostService().catch(() => null);
+      if (service?.state === "port_busy") {
+        setPortBusyFailed(false);
+        setScreen("port-busy");
+        return;
+      }
+      void refreshHosts(false);
     } else {
       setTailscaleAvailable(false);
       setTailscaleState(result?.state ?? "error");
       setTailscaleRecheckFailed(false);
       setScreen("tailscale-required");
+    }
+  };
+
+  const handlePortBusyRecheck = async () => {
+    if (portBusyChecking) return;
+    setPortBusyChecking(true);
+    setPortBusyFailed(false);
+    try {
+      const status = await api.ensureHostService();
+      if (status.state === "running") {
+        setPortBusyChecking(false);
+        setScreen("home");
+        void refreshHosts(true);
+        return;
+      }
+      if (status.state === "unavailable") {
+        setTailscaleAvailable(false);
+        setTailscaleState("missing");
+        setTailscaleRecheckFailed(false);
+        setPortBusyChecking(false);
+        setScreen("tailscale-required");
+        return;
+      }
+      if (status.state === "port_busy") {
+        setPortBusyFailed(true);
+      } else {
+        setPortBusyChecking(false);
+        setScreen("home");
+        return;
+      }
+    } catch {
+      setPortBusyFailed(true);
+    } finally {
+      setPortBusyChecking(false);
     }
   };
 
@@ -186,7 +273,9 @@ export default function App() {
     if (readiness.state === "policy_required") {
       showPolicy(
         readiness,
-        screen === "home" || screen === "settings" ? "home" : "onboarding",
+        screen === "home" || screen === "settings" || screen === "devices"
+          ? "home"
+          : "onboarding",
       );
       return;
     }
@@ -205,6 +294,12 @@ export default function App() {
       const folder = await api.attachFolder(path);
       setFolders((previous) => [...previous, folder]);
       setAttachError(null);
+      const service = await api.ensureHostService().catch(() => null);
+      if (service?.state === "port_busy") {
+        setPortBusyFailed(false);
+        setScreen("port-busy");
+        return;
+      }
       setScreen("home");
     } catch (error) {
       if (isCommandError(error) && error.code === "not_ready") {
@@ -213,7 +308,7 @@ export default function App() {
           if (next.state === "policy_required") {
             showPolicy(
               next,
-              screen === "home" || screen === "settings"
+              screen === "home" || screen === "settings" || screen === "devices"
                 ? "home"
                 : "onboarding",
             );
@@ -295,11 +390,10 @@ export default function App() {
     setRemoveError(null);
     try {
       await api.removeFolder(removeTarget.sharedFolderId);
-      setFolders((previous) =>
-        previous.filter(
-          (folder) => folder.sharedFolderId !== removeTarget.sharedFolderId,
-        ),
+      const remaining = folders.filter(
+        (folder) => folder.sharedFolderId !== removeTarget.sharedFolderId,
       );
+      setFolders(remaining);
       setRemoveTarget(null);
     } catch {
       setRemoveError(REMOVE_ERROR_COPY);
@@ -353,7 +447,12 @@ export default function App() {
   const handleNavigate = (section: HostSection) => {
     setAttachError(null);
     setSettingsError(null);
-    setScreen(section);
+    if (section === "devices") {
+      setScreen("devices");
+      void refreshHosts(true);
+    } else {
+      setScreen(section);
+    }
   };
 
   if (screen === "loading") {
@@ -401,47 +500,61 @@ export default function App() {
     );
   }
 
+  if (screen === "port-busy") {
+    return (
+      <PortBusyScreen
+        checking={portBusyChecking}
+        recheckFailed={portBusyFailed}
+        onRecheck={handlePortBusyRecheck}
+      />
+    );
+  }
+
   const hostBusy = readinessBusy || attachingFolderName !== null;
+  const section: HostSection =
+    screen === "devices" ? "devices" : screen === "settings" ? "settings" : "home";
+  const title =
+    screen === "devices" ? "Devices" : screen === "settings" ? "Settings" : "Home";
+  const headerActions =
+    screen === "devices" ? (
+      <button
+        type="button"
+        className="btn btn-outline btn-sm"
+        onClick={() => void refreshHosts(true)}
+        disabled={hostsLoading}
+      >
+        Refresh
+      </button>
+    ) : screen === "settings" ? null : (
+      <button
+        type="button"
+        className="btn btn-primary"
+        onClick={handleChooseFolder}
+        disabled={hostBusy}
+      >
+        Attach a folder
+      </button>
+    );
 
   return (
     <>
-      {screen === "home" ? (
-        <Shell
-          section="home"
-          folderCount={folders.length}
-          tailscaleAvailable={tailscaleAvailable}
-          onNavigate={handleNavigate}
-          onRecheckTailscale={handleHomeRecheckTailscale}
-          title="Home"
-          actions={
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={handleChooseFolder}
-              disabled={hostBusy}
-            >
-              Attach a folder
-            </button>
-          }
-        >
-          <HomeScreen
-            folders={folders}
-            onAttach={handleChooseFolder}
-            onRemove={handleRemoveRequest}
-            attachingFolderName={attachingFolderName}
-            attachError={attachError}
-            attachBusy={hostBusy}
+      <Shell
+        section={section}
+        folderCount={folders.length}
+        hostCount={hosts.length}
+        tailscaleAvailable={tailscaleAvailable}
+        onNavigate={handleNavigate}
+        onRecheckTailscale={handleHomeRecheckTailscale}
+        title={title}
+        actions={headerActions}
+      >
+        {screen === "devices" ? (
+          <DevicesScreen
+            hosts={hosts}
+            loading={hostsLoading}
+            onRefresh={() => void refreshHosts(true)}
           />
-        </Shell>
-      ) : (
-        <Shell
-          section="settings"
-          folderCount={folders.length}
-          tailscaleAvailable={tailscaleAvailable}
-          onNavigate={handleNavigate}
-          onRecheckTailscale={handleHomeRecheckTailscale}
-          title="Settings"
-        >
+        ) : screen === "settings" ? (
           <SettingsScreen
             settings={settings}
             pending={settingsPending}
@@ -450,8 +563,18 @@ export default function App() {
             onToggleAlerts={handleToggleAlerts}
             onQuit={handleQuit}
           />
-        </Shell>
-      )}
+        ) : (
+          <HomeScreen
+            folders={folders}
+            hosts={hosts}
+            onAttach={handleChooseFolder}
+            onRemove={handleRemoveRequest}
+            attachingFolderName={attachingFolderName}
+            attachError={attachError}
+            attachBusy={hostBusy}
+          />
+        )}
+      </Shell>
 
       {removeTarget ? (
         <RemoveFolderDialog

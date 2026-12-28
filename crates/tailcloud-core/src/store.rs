@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 
 pub const SETTING_LAUNCH_AT_LOGIN: &str = "launch_at_login";
 pub const SETTING_ALERTS_ENABLED: &str = "alerts_enabled";
@@ -23,6 +24,51 @@ pub struct SharedFolder {
     pub name: String,
     /// Local path on this computer.
     pub path: String,
+}
+
+pub const KIND_DOWNLOAD: &str = "download";
+pub const KIND_DROP: &str = "drop";
+
+/// Per-Shared-Folder policy for Client Link Requests. Requests are off by
+/// default; when enabled the defaults are Download only, max expiry 7 days,
+/// password not required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRequestPolicy {
+    pub shared_folder_id: String,
+    pub requests_enabled: bool,
+    pub allowed_kinds: Vec<String>,
+    pub max_expiry_days: Option<u32>,
+    pub password_required: bool,
+}
+
+impl LinkRequestPolicy {
+    pub fn default_for(shared_folder_id: &str) -> Self {
+        Self {
+            shared_folder_id: shared_folder_id.to_string(),
+            requests_enabled: false,
+            allowed_kinds: vec![KIND_DOWNLOAD.to_string()],
+            max_expiry_days: Some(7),
+            password_required: false,
+        }
+    }
+}
+
+/// A granted Link Request (the stub link record later Share Links tickets use).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredLinkRequest {
+    pub id: String,
+    pub shared_folder_id: String,
+    pub target: String,
+    pub kind: String,
+    /// `None` means never expires.
+    pub expiry_days: Option<u32>,
+    pub password_set: bool,
+    pub requested_by: String,
+    pub token: String,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub revoked: bool,
 }
 
 #[derive(Debug)]
@@ -97,7 +143,27 @@ impl Store {
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );
-             PRAGMA user_version = 1;",
+             CREATE TABLE IF NOT EXISTS link_request_policies (
+                 shared_folder_id TEXT PRIMARY KEY,
+                 requests_enabled INTEGER NOT NULL DEFAULT 0,
+                 allowed_kinds TEXT NOT NULL DEFAULT 'download',
+                 max_expiry_days INTEGER,
+                 password_required INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS link_requests (
+                 id TEXT PRIMARY KEY,
+                 shared_folder_id TEXT NOT NULL,
+                 target TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 expiry_days INTEGER,
+                 password_set INTEGER NOT NULL DEFAULT 0,
+                 requested_by TEXT NOT NULL,
+                 token TEXT NOT NULL UNIQUE,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER,
+                 revoked INTEGER NOT NULL DEFAULT 0
+             );
+             PRAGMA user_version = 2;",
         )?;
 
         Ok(Self { conn })
@@ -190,5 +256,131 @@ impl Store {
 
     pub fn set_onboarding_completed(&self, completed: bool) -> Result<(), StoreError> {
         self.set_bool_setting(SETTING_ONBOARDING_COMPLETED, completed)
+    }
+
+    /// Returns the Shared Folder's Link Request policy, or the default
+    /// (requests off; Download only; max 7 days; password not required).
+    pub fn link_request_policy(
+        &self,
+        shared_folder_id: &str,
+    ) -> Result<LinkRequestPolicy, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT requests_enabled, allowed_kinds, max_expiry_days, password_required
+             FROM link_request_policies WHERE shared_folder_id = ?1",
+        )?;
+        let mut rows = statement.query(params![shared_folder_id])?;
+        if let Some(row) = rows.next()? {
+            let enabled: i64 = row.get(0)?;
+            let kinds_text: String = row.get(1)?;
+            let max_expiry: Option<i64> = row.get(2)?;
+            let password_required: i64 = row.get(3)?;
+            let allowed_kinds = kinds_text
+                .split(',')
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .map(str::to_string)
+                .collect();
+            Ok(LinkRequestPolicy {
+                shared_folder_id: shared_folder_id.to_string(),
+                requests_enabled: enabled != 0,
+                allowed_kinds,
+                max_expiry_days: max_expiry.and_then(|days| u32::try_from(days).ok()),
+                password_required: password_required != 0,
+            })
+        } else {
+            Ok(LinkRequestPolicy::default_for(shared_folder_id))
+        }
+    }
+
+    pub fn set_link_request_policy(&self, policy: &LinkRequestPolicy) -> Result<(), StoreError> {
+        let kinds = policy.allowed_kinds.join(",");
+        let max_expiry: Option<i64> = policy.max_expiry_days.map(i64::from);
+        self.conn.execute(
+            "INSERT INTO link_request_policies
+                 (shared_folder_id, requests_enabled, allowed_kinds, max_expiry_days, password_required)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(shared_folder_id) DO UPDATE SET
+                 requests_enabled = excluded.requests_enabled,
+                 allowed_kinds = excluded.allowed_kinds,
+                 max_expiry_days = excluded.max_expiry_days,
+                 password_required = excluded.password_required",
+            params![
+                policy.shared_folder_id,
+                i64::from(policy.requests_enabled),
+                kinds,
+                max_expiry,
+                i64::from(policy.password_required),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_link_request(&self, request: &StoredLinkRequest) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO link_requests
+                 (id, shared_folder_id, target, kind, expiry_days, password_set,
+                  requested_by, token, created_at, expires_at, revoked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                request.id,
+                request.shared_folder_id,
+                request.target,
+                request.kind,
+                request.expiry_days.map(i64::from),
+                i64::from(request.password_set),
+                request.requested_by,
+                request.token,
+                request.created_at,
+                request.expires_at,
+                i64::from(request.revoked),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists requests submitted by one Tailscale login name, newest first.
+    pub fn link_requests_for(
+        &self,
+        requested_by: &str,
+    ) -> Result<Vec<StoredLinkRequest>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, shared_folder_id, target, kind, expiry_days, password_set,
+                    requested_by, token, created_at, expires_at, revoked
+             FROM link_requests WHERE requested_by = ?1 ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = statement.query_map(params![requested_by], |row| {
+            let expiry_days: Option<i64> = row.get(4)?;
+            let expires_at: Option<i64> = row.get(9)?;
+            let revoked: i64 = row.get(10)?;
+            let password_set: i64 = row.get(5)?;
+            Ok(StoredLinkRequest {
+                id: row.get(0)?,
+                shared_folder_id: row.get(1)?,
+                target: row.get(2)?,
+                kind: row.get(3)?,
+                expiry_days: expiry_days.and_then(|days| u32::try_from(days).ok()),
+                password_set: password_set != 0,
+                requested_by: row.get(6)?,
+                token: row.get(7)?,
+                created_at: row.get(8)?,
+                expires_at,
+                revoked: revoked != 0,
+            })
+        })?;
+        let mut requests = Vec::new();
+        for row in rows {
+            requests.push(row?);
+        }
+        Ok(requests)
+    }
+
+    /// Marks a Link Request revoked (permanent). Used by tests now and the
+    /// Share Links ticket later.
+    pub fn revoke_link_request(&self, id: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE link_requests SET revoked = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(changed > 0)
     }
 }

@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
 
-export type HostSection = "home" | "settings";
+export type HostSection = "home" | "devices" | "settings";
 
 interface ShellProps {
   section: HostSection;
   folderCount: number;
+  hostCount: number;
   tailscaleAvailable: boolean;
   onNavigate: (section: HostSection) => void;
   onRecheckTailscale: () => void;
@@ -16,6 +17,7 @@ interface ShellProps {
 export function Shell({
   section,
   folderCount,
+  hostCount,
   tailscaleAvailable,
   onNavigate,
   onRecheckTailscale,
@@ -23,6 +25,42 @@ export function Shell({
   actions,
   children,
 }: ShellProps) {
+  const hasFolders = folderCount > 0;
+  const homeLabel = hasFolders ? "Home" : "Shared folders";
+
+  const homeItem = (
+    <button
+      type="button"
+      className={`rail-item ${section === "home" ? "active" : ""}`}
+      onClick={() => onNavigate("home")}
+      aria-current={section === "home" ? "page" : undefined}
+    >
+      <span aria-hidden="true">▤</span> {homeLabel}
+      {folderCount > 0 ? <span className="count">{folderCount}</span> : null}
+    </button>
+  );
+  const settingsItem = (
+    <button
+      type="button"
+      className={`rail-item ${section === "settings" ? "active" : ""}`}
+      onClick={() => onNavigate("settings")}
+      aria-current={section === "settings" ? "page" : undefined}
+    >
+      <span aria-hidden="true">⚙</span> Settings
+    </button>
+  );
+  const devicesItem = (
+    <button
+      type="button"
+      className={`rail-item ${section === "devices" ? "active" : ""}`}
+      onClick={() => onNavigate("devices")}
+      aria-current={section === "devices" ? "page" : undefined}
+    >
+      <span aria-hidden="true">◫</span> Devices
+      {hostCount > 0 ? <span className="count">{hostCount}</span> : null}
+    </button>
+  );
+
   return (
     <div className="shell">
       <aside className="rail" aria-label="TailCloud navigation">
@@ -30,24 +68,23 @@ export function Shell({
           <span className="brand-mark" aria-hidden="true" />
           <span className="brand-name">TailCloud</span>
         </div>
-        <div className="rail-label">This Host</div>
-        <button
-          type="button"
-          className={`rail-item ${section === "home" ? "active" : ""}`}
-          onClick={() => onNavigate("home")}
-          aria-current={section === "home" ? "page" : undefined}
-        >
-          <span aria-hidden="true">▤</span> Home
-          {folderCount > 0 ? <span className="count">{folderCount}</span> : null}
-        </button>
-        <button
-          type="button"
-          className={`rail-item ${section === "settings" ? "active" : ""}`}
-          onClick={() => onNavigate("settings")}
-          aria-current={section === "settings" ? "page" : undefined}
-        >
-          <span aria-hidden="true">⚙</span> Settings
-        </button>
+        {hasFolders ? (
+          <>
+            <div className="rail-label">This Host</div>
+            {homeItem}
+            {settingsItem}
+            <div className="rail-label spaced">Tailnet</div>
+            {devicesItem}
+          </>
+        ) : (
+          <>
+            <div className="rail-label">Tailnet</div>
+            {devicesItem}
+            <div className="rail-label spaced">This Device</div>
+            {homeItem}
+            {settingsItem}
+          </>
+        )}
         <div className="rail-foot">
           <div className="status">
             <span className={`dot ${tailscaleAvailable ? "" : "bad"}`} />

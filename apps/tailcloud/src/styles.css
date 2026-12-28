@@ -341,6 +341,9 @@ input {
   font-size: 11px;
   color: var(--color-muted);
 }
+.rail-label.spaced {
+  margin-top: 20px;
+}
 .rail-foot {
   margin-top: auto;
   border-top: 1px solid var(--color-line);
@@ -640,4 +643,52 @@ input {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 22px;
+}
+
+/* ---- host rows ---- */
+.host-rows {
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--color-surface);
+}
+.host-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--color-line);
+  font-size: 13px;
+}
+.host-row:last-child {
+  border-bottom: none;
+}
+.host-row.offline {
+  background: #f7f3ea;
+}
+.host-row.offline .host-title {
+  color: var(--color-muted);
+}
+.host-main {
+  flex: 1;
+  min-width: 0;
+}
+.host-title {
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.host-sub {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-muted);
+  margin-top: 2px;
+}
+.host-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
 }

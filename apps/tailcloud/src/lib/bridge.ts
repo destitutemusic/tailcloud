@@ -11,11 +11,31 @@ export interface Settings {
   alertsEnabled: boolean;
 }
 
+export type HostServiceState =
+  | "running"
+  | "stopped"
+  | "port_busy"
+  | "unavailable";
+
+export interface HostInfo {
+  nodeId: string;
+  displayName: string;
+  magicDnsName: string;
+  online: boolean;
+  lastSeen: number | null;
+}
+
 export interface Bootstrap {
   startScreen: "welcome" | "home";
   folders: SharedFolder[];
   settings: Settings;
   tailscaleAvailable: boolean;
+  hostService: HostServiceState;
+  hosts: HostInfo[];
+}
+
+export interface HostServiceStatus {
+  state: HostServiceState;
 }
 
 export interface TailscaleCheck {
@@ -59,6 +79,8 @@ export function isCommandError(error: unknown): error is CommandError {
 
 export const api = {
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
+  discoverHosts: () => invoke<HostInfo[]>("discover_hosts"),
+  ensureHostService: () => invoke<HostServiceStatus>("ensure_host_service"),
   checkTailscale: () => invoke<TailscaleCheck>("check_tailscale"),
   checkReadiness: () => invoke<Readiness>("check_readiness"),
   chooseFolder: () => invoke<string | null>("choose_folder"),
