@@ -10,7 +10,7 @@ A Host serves its public Share Links with its own loopback link server, exposed 
 
 ## Consequences
 
-- Port rules: never run any serve/funnel reset command (they wipe the whole ServeConfig); never enable Funnel on a Serve-private port (a Funnel port is public in full); if 443, 8443 and 10000 are all taken by other services, public sharing is unavailable and the app says why.
+- Port rules: never run any reset command for serve or funnel (they wipe the whole ServeConfig); never enable Funnel on a Serve-private port (a Funnel port is public in full); if 443, 8443 and 10000 are all taken by other services, public sharing is unavailable and the app says why.
 - Routes on the dedicated port: `/s/<token>` (Recipient page), `/s/<token>/f/<path>` (file download), `/s/<token>/zip` (Download all), `/s/<token>/u` (upload endpoint); plain 404 elsewhere. Tokens only in the path, no tracking cookies (the 1-hour HttpOnly password-session cookie scoped to `/s/<token>` is intended), `Cache-Control: no-store`, `Referrer-Policy: no-referrer`; a token is immutable — revoking kills it for good.
 - Transfer flow: Drop Link uploads land directly in the folder the link targets, never overwrite (`name (1).ext`), stream to a `.part` file renamed on completion; downloads and folder zips stream on the fly; multiple files per upload; the only ceiling is free disk space.
 - Enforcement: every request checks the link's live state; revoked or expired renders "This link is no longer available." on the next request.
