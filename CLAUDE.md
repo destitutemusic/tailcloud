@@ -319,3 +319,17 @@ were handed and what counts as done. If you are setting up a world pack for your
 OpenRig seat skills: if `OPENRIG_SESSION_NAME` is set, run `rig skill loadout --seat self` and use the router skill it names; if it isn't set, this line doesn't apply to you.
 
 <!-- END OpenRig MANAGED BLOCK: openrig-seat-skills.md -->
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in this repo's GitHub Issues (`gh` CLI). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: GLOSSARY.md at the root, ADRs in docs/adr/. See `docs/agents/domain.md`.

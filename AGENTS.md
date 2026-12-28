@@ -17,6 +17,8 @@ Matt Pocock's engineering skills are vendored in this repo from https://github.c
 
 Use `/ask-matt` to pick the right skill. Run `/setup-matt-pocock-skills` once before first use of the engineering flow.
 
+Repo conventions for the skills (issue tracker, triage labels, domain docs) are recorded in `CLAUDE.md` under `## Agent skills` and in `docs/agents/`.
+
 
 <!-- BEGIN OpenRig MANAGED BLOCK: openrig-seat-skills.md -->
 OpenRig seat skills: if `OPENRIG_SESSION_NAME` is set, run `rig skill loadout --seat self` and use the router skill it names; if it isn't set, this line doesn't apply to you.
