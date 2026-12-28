@@ -15,7 +15,7 @@ The only internet-facing surface is the Funnel port running the link server. Tai
 
 **Tailnet and local boundaries**
 
-- File service binds only the Tailscale IP on port 47800; link server binds only `127.0.0.1`; nothing on the LAN; TLS for public traffic is Tailscale's, never plaintext to the internet.
+- The 47800 app service binds only the Tailscale IP on port 47800; link server binds only `127.0.0.1`; nothing on the LAN; TLS for public traffic is Tailscale's, never plaintext to the internet.
 - Every 47800 route except the unauthenticated `/tailcloud/v1/hello` marker is authorised by `whois` on the TCP source (member devices only; shared-in guests and tagged devices rejected); client-supplied headers are never trusted as identity. Taildrive file access follows Tailscale policy grants (`autogroup:member` -> `autogroup:self` in the guided snippet). The public link server authenticates with link tokens/password sessions; it uses only the trusted `X-Forwarded-For` written by the local `tailscaled` proxy, for rate limiting and logs, never as identity.
 
 **Privacy**

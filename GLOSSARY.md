@@ -30,6 +30,9 @@ _Avoid_: viewer, peer
 A folder on a **Host** that member-owned **Devices** on the **Tailnet** can read and write over Taildrive, subject to tailnet policy grants.
 _Avoid_: attached folder, drive, share, library
 
+**Shared Folder ID**:
+The **Host**'s collision-resolved sanitised Taildrive share name, used as `<share>` in the Taildrive path and as the identifier in the 47800 Link Request API. Identical to that share name, not a DB id, path or hash; stable across app restarts while the share exists, changing only on rename or remove and reattach.
+
 **Share Link**:
 A secret URL that lets a **Recipient** reach a file or folder inside a **Shared Folder** from outside the **Tailnet**.
 _Avoid_: link, share, URL

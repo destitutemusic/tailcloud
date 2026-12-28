@@ -1,6 +1,6 @@
 # App stack: Tauri 2 with a Rust core and React/TypeScript UI
 
-TailCloud v1 must ship on Windows, macOS, Linux, Android and iOS from one codebase, with a tray-resident desktop host that talks to the local Tailscale daemon and a WebDAV client on every platform. We chose **Tauri 2**: a reusable Rust core crate (`crates/tailcloud-core`: protocol types, Tailscale LocalAPI/CLI client, Taildrive WebDAV client, host file service, link server and access controls) behind a React + TypeScript + Vite + Tailwind UI shared by desktop and mobile builds. The core stays a standalone library so a Flutter shell remains possible if Tauri mobile fails its device or App Store spikes.
+TailCloud v1 must ship on Windows, macOS, Linux, Android and iOS from one codebase, with a tray-resident desktop host that talks to the local Tailscale daemon and a WebDAV client on every platform. We chose **Tauri 2**: a reusable Rust core crate (`crates/tailcloud-core`: protocol types, Tailscale LocalAPI/CLI client, Taildrive WebDAV client, 47800 app service, link server and access controls) behind a React + TypeScript + Vite + Tailwind UI shared by desktop and mobile builds. The core stays a standalone library so a Flutter shell remains possible if Tauri mobile fails its device or App Store spikes.
 
 ## Considered Options
 
