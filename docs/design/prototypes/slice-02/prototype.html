@@ -1,0 +1,773 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TailCloud — Slice 02 UI prototype</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&family=Newsreader:ital,wght@1,400;1,500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --paper:#F4F1EA; --surface:#FBF9F4; --ink:#16211F; --muted:#5C6763;
+  --line:#D9D4C7; --signal:#D9532F; --ok:#2E6B5E; --warn:#B4691E; --danger:#B53A2B;
+  --stage:#1C2421; --stage-line:#2C3733;
+  --sans:'Archivo',sans-serif; --mono:'IBM Plex Mono',monospace; --serif:'Newsreader',serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:var(--stage);
+  background-image:linear-gradient(var(--stage-line) 1px,transparent 1px),linear-gradient(90deg,var(--stage-line) 1px,transparent 1px);
+  background-size:32px 32px;
+  color:var(--paper); font-family:var(--sans); min-height:100vh;
+  padding:20px 20px 40px;
+}
+.studio{max-width:1040px;margin:0 auto}
+.studio-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.studio-title{font-family:var(--mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--paper);opacity:.9}
+.studio-title b{color:var(--signal);font-weight:500}
+.studio-controls{display:flex;align-items:center;gap:6px;margin-left:auto}
+.studio select{
+  background:#111917;color:var(--paper);border:1px solid #3C4944;border-radius:4px;
+  font-family:var(--mono);font-size:12px;padding:8px 10px;min-width:260px;cursor:pointer;
+}
+.studio-bar button{
+  background:#111917;color:var(--paper);border:1px solid #3C4944;border-radius:4px;
+  font-family:var(--mono);font-size:12px;padding:8px 11px;cursor:pointer;
+}
+.studio-bar button:hover,.studio-bar select:hover{border-color:var(--signal)}
+.studio-bar button:disabled{opacity:.35;cursor:default}
+
+.window{
+  background:var(--paper);color:var(--ink);border:1px solid #0D1311;border-radius:12px;
+  overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.42);
+  min-height:620px;display:flex;flex-direction:column;
+}
+.titlebar{
+  height:38px;flex:none;background:#EAE6DC;border-bottom:1px solid var(--line);
+  display:flex;align-items:center;gap:10px;padding:0 14px;font-family:var(--mono);font-size:11px;color:var(--muted);
+}
+.dots{display:flex;gap:5px}
+.dots i{width:8px;height:8px;border:1px solid #A8A395;border-radius:50%;display:block}
+.titlebar .tb-name{color:var(--ink);letter-spacing:.04em}
+.titlebar .tb-status{margin-left:auto;display:flex;align-items:center;gap:7px}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:var(--ok)}
+.dot.off{background:#9A9F9B}.dot.warn{background:var(--warn)}.dot.bad{background:var(--danger)}
+.app{position:relative;flex:1;display:flex;min-height:582px}
+
+/* shell */
+.rail{
+  width:216px;flex:none;background:#EDE9DF;border-right:1px solid var(--line);
+  display:flex;flex-direction:column;padding:18px 14px 14px;
+}
+.brand{display:flex;align-items:center;gap:9px;margin-bottom:24px}
+.brand-mark{width:14px;height:14px;background:var(--signal);display:block;flex:none}
+.brand-name{font-weight:700;font-size:17px;letter-spacing:-.02em}
+.rail-label{
+  font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;
+  color:var(--muted);margin:0 0 8px 8px;
+}
+.rail-item{
+  display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:4px;
+  font-size:13px;font-weight:500;color:var(--muted);cursor:pointer;margin-bottom:2px;
+}
+.rail-item:hover{background:#E4DFD3;color:var(--ink)}
+.rail-item.active{background:var(--surface);color:var(--ink);box-shadow:inset 2px 0 0 var(--signal)}
+.rail-item .count{margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)}
+.rail-foot{margin-top:auto;border-top:1px solid var(--line);padding-top:12px;font-family:var(--mono);font-size:10px;color:var(--muted);line-height:1.6}
+.rail-foot .status{display:flex;align-items:center;gap:7px;color:var(--ink);font-size:11px;margin-bottom:6px}
+.main{flex:1;display:flex;flex-direction:column;min-width:0;position:relative;background:var(--paper)}
+.header{
+  height:56px;flex:none;border-bottom:1px solid var(--line);
+  display:flex;align-items:center;gap:12px;padding:0 24px;background:var(--surface);
+}
+.crumb{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
+.crumb .sep{opacity:.45}
+.crumb strong{color:var(--ink);font-size:15px;font-weight:600}
+.header-actions{margin-left:auto;display:flex;gap:8px;align-items:center}
+.content{padding:24px;flex:1;overflow:auto}
+
+/* banner */
+.banner{
+  display:flex;align-items:center;gap:12px;padding:11px 24px;min-height:44px;
+  border-bottom:1px solid var(--line);background:var(--surface);border-left:3px solid var(--warn);font-size:13px;
+}
+.banner.bad{border-left-color:var(--danger)}
+.banner.ok{border-left-color:var(--ok)}
+.banner .b-msg{flex:1}
+.banner .b-tag{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+
+/* typography */
+h1,h2,h3,p{margin:0}
+.page-title{font-size:24px;font-weight:600;letter-spacing:-.02em;margin-bottom:4px}
+.page-sub{font-size:13px;color:var(--muted)}
+.sect-head{display:flex;align-items:center;gap:10px;margin:0 0 12px}
+.sect-head h2{font-size:16px;font-weight:600;letter-spacing:-.01em}
+.sect-head .meta{font-family:var(--mono);font-size:11px;color:var(--muted)}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted)}
+.note-line{font-family:var(--mono);font-size:11px;color:var(--muted);line-height:1.6}
+.eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--signal);margin-bottom:18px}
+
+/* buttons */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  height:36px;padding:0 14px;border-radius:4px;font-family:var(--sans);font-size:13px;font-weight:600;
+  cursor:pointer;border:1px solid transparent;white-space:nowrap;
+}
+.btn-primary{background:var(--signal);color:#FFF9F4;border-color:var(--signal)}
+.btn-primary:hover{background:#C24625}
+.btn-outline{background:var(--surface);color:var(--ink);border-color:var(--ink)}
+.btn-outline:hover{background:#EFEAE0}
+.btn-danger{background:var(--danger);color:#FFF9F4;border-color:var(--danger)}
+.btn-danger:hover{background:#9C2F22}
+.btn-ghost{background:transparent;color:var(--ink);padding:0 8px}
+.btn-ghost:hover{background:#E8E3D7}
+.btn:disabled{background:#E7E2D7;color:#9A9F9B;border-color:var(--line);cursor:not-allowed}
+.btn-sm{height:30px;padding:0 10px;font-size:12px}
+.btn:focus-visible,a:focus-visible,select:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+a{color:var(--signal);text-decoration:underline;text-underline-offset:2px}
+
+/* badges */
+.badge{
+  display:inline-flex;align-items:center;gap:5px;font-family:var(--mono);font-size:10px;
+  letter-spacing:.06em;text-transform:uppercase;padding:3px 7px;border:1px solid var(--line);
+  border-radius:3px;color:var(--muted);background:var(--surface);
+}
+.badge.ok{color:var(--ok);border-color:#A9C4BC;background:#EDF4F1}
+.badge.warn{color:var(--warn);border-color:#DCC3A0;background:#FBF3E8}
+.badge.bad{color:var(--danger);border-color:#E0B3AD;background:#FBF0EE}
+.badge.slice{color:var(--signal);border-color:#E7B6A6;background:#FDF1EC}
+
+/* cards */
+.card{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:16px;position:relative}
+.card + .card{margin-top:12px}
+.card-head{display:flex;align-items:flex-start;gap:12px}
+.card-title{font-size:17px;font-weight:600;letter-spacing:-.01em}
+.card-path{font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:4px;word-break:break-all}
+.space-y{display:flex;flex-direction:column;gap:12px}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.section-block{margin-bottom:28px}
+.stack{display:flex;flex-direction:column;gap:10px}
+
+/* empty state */
+.empty{
+  border:1px dashed var(--line);border-radius:8px;padding:26px 22px;background:rgba(251,249,244,.6);
+}
+.empty-title{font-size:15px;font-weight:600;margin-bottom:6px}
+.empty-body{font-size:13px;color:var(--muted);line-height:1.55;max-width:460px}
+.empty .btn{margin-top:14px}
+
+/* row list */
+.rows{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface)}
+.row{display:flex;align-items:center;gap:12px;min-height:46px;padding:8px 14px;border-bottom:1px solid var(--line);font-size:13px}
+.row:last-child{border-bottom:none}
+.row.click{cursor:pointer}
+.row.click:hover{background:#F1EDE3}
+.row .r-main{flex:1;min-width:0}
+.row .r-title{font-weight:600;display:flex;align-items:center;gap:8px}
+.row .r-sub{font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:2px}
+.row .r-end{display:flex;align-items:center;gap:8px;margin-left:auto}
+.row.off .r-title{color:var(--muted)}
+.row.unavail{background:#F7F3EA}
+
+/* table */
+table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow:hidden;font-size:13px}
+th{
+  text-align:left;font-family:var(--mono);font-size:10px;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--muted);font-weight:500;padding:10px 14px;border-bottom:1px solid var(--line);background:#F0ECE2;
+}
+th.num,td.num{text-align:right;font-family:var(--mono);font-size:11px;white-space:nowrap}
+td{padding:0 14px;height:44px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:#F3EFE5}
+.tname{display:flex;align-items:center;gap:9px;font-weight:500}
+.ico{width:15px;height:15px;flex:none;color:var(--muted)}
+
+/* onboarding */
+.onboard{max-width:520px;margin:0 auto;padding:44px 24px;display:flex;flex-direction:column;justify-content:center;min-height:582px}
+.steps{display:flex;gap:5px;margin:0 0 28px}
+.steps i{height:3px;flex:1;background:var(--line);display:block}
+.steps i.done{background:var(--ok)}
+.steps i.now{background:var(--signal)}
+.onboard h1{font-size:26px;font-weight:600;letter-spacing:-.025em;margin-bottom:12px;line-height:1.25}
+.onboard h1.serif{font-family:var(--serif);font-style:italic;font-weight:400;font-size:34px;line-height:1.18}
+.onboard .lead{font-size:14px;line-height:1.65;color:var(--muted);margin-bottom:24px;max-width:460px}
+.onboard .actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:22px}
+.onboard-foot{margin-top:34px;padding-top:14px;border-top:1px solid var(--line);font-family:var(--mono);font-size:11px;color:var(--muted);line-height:1.6}
+.picker-box{
+  border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:18px;
+  display:flex;align-items:center;gap:14px;margin:18px 0 12px;
+}
+.picker-box .pb-icon{width:34px;height:34px;border:1px solid var(--ink);border-radius:4px;display:grid;place-items:center;color:var(--signal)}
+.snippet{
+  background:#16211F;color:#E9E5DA;border-radius:6px;padding:14px 16px;
+  font-family:var(--mono);font-size:11.5px;line-height:1.65;
+  border-left:3px solid var(--signal);margin:14px 0;white-space:pre-wrap;overflow-wrap:anywhere;
+}
+.field-row{display:flex;align-items:center;gap:10px;margin:10px 0}
+.field{
+  flex:1;height:36px;border:1px solid var(--line);background:var(--surface);border-radius:4px;
+  padding:0 12px;font-family:var(--mono);font-size:12px;color:var(--ink);display:flex;align-items:center;
+}
+.field strong{font-family:var(--sans);font-weight:600}
+.status-line{font-family:var(--mono);font-size:11px;color:var(--warn);margin-top:14px;display:flex;align-items:center;gap:8px}
+.error-line{font-family:var(--mono);font-size:11px;color:var(--danger);margin-top:14px}
+
+/* settings */
+.setting{display:flex;align-items:flex-start;gap:16px;padding:16px 0;border-bottom:1px solid var(--line)}
+.setting:last-child{border-bottom:none}
+.setting .s-text{flex:1}
+.setting .s-title{font-size:14px;font-weight:600}
+.setting .s-sub{font-size:12px;color:var(--muted);margin-top:4px;line-height:1.5}
+.toggle{width:38px;height:22px;border-radius:12px;background:var(--ok);position:relative;flex:none;margin-top:2px}
+.toggle::after{content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:#fff;top:3px;right:3px}
+.toggle.off{background:#C7C2B6}.toggle.off::after{right:auto;left:3px}
+
+/* dialog */
+.scrim{position:absolute;inset:0;background:rgba(22,33,31,.42);display:flex;align-items:center;justify-content:center;z-index:5;padding:20px}
+.dialog{
+  width:420px;max-width:100%;background:var(--surface);border:1px solid var(--ink);
+  border-left:3px solid var(--signal);border-radius:8px;padding:20px;box-shadow:0 18px 44px rgba(0,0,0,.22);
+}
+.dialog.danger{border-left-color:var(--danger)}
+.dialog h2{font-size:18px;font-weight:600;letter-spacing:-.015em;margin-bottom:10px}
+.dialog p{font-size:13px;line-height:1.6;color:var(--muted)}
+.dialog .d-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:22px}
+.dialog .field{margin-top:14px}
+
+/* placeholder panel */
+.placeholder{border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:28px;text-align:center}
+.placeholder h3{font-size:16px;font-weight:600;margin-bottom:8px}
+.placeholder p{font-size:13px;color:var(--muted);line-height:1.6;max-width:400px;margin:0 auto 14px}
+
+/* tabs */
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:18px}
+.tab{padding:9px 14px;font-size:13px;font-weight:600;color:var(--muted);border-bottom:2px solid transparent;cursor:pointer;display:flex;align-items:center;gap:8px}
+.tab.active{color:var(--ink);border-bottom-color:var(--signal)}
+
+/* studio note */
+.note{max-width:1040px;margin:14px auto 0;display:flex;gap:14px;align-items:baseline;font-family:var(--mono);font-size:11px;color:#A8B5AF;line-height:1.6}
+.note b{color:var(--signal);font-weight:500;white-space:nowrap}
+@media (max-width:720px){
+  body{padding:12px}
+  .rail{width:170px}
+  .grid-2{grid-template-columns:1fr}
+  .studio select{min-width:180px}
+}
+</style>
+</head>
+<body>
+<div class="studio">
+  <div class="studio-bar">
+    <div class="studio-title"><b>TailCloud</b> &nbsp;/&nbsp; Slice 02 UI prototype</div>
+    <div class="studio-controls">
+      <button id="prev" type="button" aria-label="Previous screen">←</button>
+      <select id="screen-select" aria-label="Choose prototype screen"></select>
+      <button id="next" type="button" aria-label="Next screen">→</button>
+    </div>
+  </div>
+  <div class="window">
+    <div class="titlebar">
+      <span class="dots"><i></i><i></i><i></i></span>
+      <span class="tb-name">tailcloud</span>
+      <span class="tb-status" id="tb-status"></span>
+    </div>
+    <div class="app" id="app"></div>
+  </div>
+  <div class="note"><b id="note-tag"></b><span id="note-text"></span></div>
+</div>
+
+<script>
+const I = {
+  folder: '<svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 5.5h5l1.5 1.8h8.5v7.2H2.5z"/></svg>',
+  file: '<svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 2.5h6.5l3.5 3.5v11.5H5z"/><path d="M11.5 2.5v3.5h3.5"/></svg>',
+  dots: '<svg class="ico" viewBox="0 0 20 20" fill="currentColor"><circle cx="5" cy="10" r="1.3"/><circle cx="10" cy="10" r="1.3"/><circle cx="15" cy="10" r="1.3"/></svg>',
+  back: '<svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 4l-6 6 6 6"/></svg>',
+  plus: '<svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 4v12M4 10h12"/></svg>',
+  up: '<svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 14V4m-4 4l4-4 4 4M3.5 15.5h13"/></svg>',
+  refresh: '<svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M16 8a6 6 0 1 0 .3 4"/><path d="M16 3.5V8h-4.5"/></svg>',
+  alert: '<svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 2.5L18 17H2z"/><path d="M10 8v4M10 14.5v.3"/></svg>'
+};
+const POLICY = `{
+  "nodeAttrs": [
+    { "target": ["*"], "attr": ["drive:access"] },
+    { "target": ["autogroup:admin"], "attr": ["drive:share", "drive:access"] }
+  ],
+  "grants": [
+    {
+      "src": ["autogroup:member"],
+      "dst": ["autogroup:self"],
+      "app": { "tailscale.com/cap/drive": [{ "shares": ["*"], "access": "rw" }] }
+    }
+  ]
+}`;
+const FUNNEL_CMD = 'tailscale funnel --bg --https=<chosen-port> http://127.0.0.1:<link-port>';
+const FUNNEL_CMD_HTML = FUNNEL_CMD.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const G = (id, label='Go', cls='btn btn-outline btn-sm') => `<button type="button" class="${cls}" data-go="${id}">${label}</button>`;
+
+function onboard({step=1, total=4, eyebrow, title, serif=false, lead, body='', actions='', foot=''}){
+  let segs='';
+  for(let i=1;i<=total;i++) segs += `<i class="${i<step?'done':i===step?'now':''}"></i>`;
+  return `<div class="onboard">
+    <div class="eyebrow">${eyebrow}</div>
+    <div class="steps">${segs}</div>
+    <h1 class="${serif?'serif':''}">${title}</h1>
+    <p class="lead">${lead}</p>
+    ${body}
+    <div class="actions">${actions}</div>
+    ${foot?`<div class="onboard-foot">${foot}</div>`:''}
+  </div>`;
+}
+function shell({role='host', section='', breadcrumb='', title='', actions='', banner='', body='', status='Tailscale connected', statusDot='', railNote='Closing the window keeps TailCloud in the tray.'}){
+  const railItems = role==='host' ? `
+    <div class="rail-label">This Host</div>
+    <div class="rail-item ${section==='home'?'active':''}" data-go="host-home">${I.folder} Home <span class="count">2</span></div>
+    <div class="rail-item ${section==='settings'?'active':''}" data-go="host-settings">⚙ Settings</div>
+    <div class="rail-label" style="margin-top:20px">Tailnet</div>
+    <div class="rail-item" data-go="client-hosts">◫ Devices <span class="count">4</span></div>
+  ` : `
+    <div class="rail-label">Tailnet</div>
+    <div class="rail-item ${section==='hosts'?'active':''}" data-go="client-hosts">◫ Devices <span class="count">4</span></div>
+    <div class="rail-label" style="margin-top:20px">This Device</div>
+    <div class="rail-item" data-go="host-home-empty">${I.folder} Shared folders</div>
+    <div class="rail-item ${section==='settings'?'active':''}" data-go="host-settings">⚙ Settings</div>
+  `;
+  return `<aside class="rail">
+      <div class="brand"><span class="brand-mark"></span><span class="brand-name">TailCloud</span></div>
+      ${railItems}
+      <div class="rail-foot">
+        <div class="status"><span class="dot ${statusDot}"></span>${status}</div>
+        <div>${railNote}</div>
+      </div>
+    </aside>
+    <div class="main">
+      <div class="header">
+        <div class="crumb">${breadcrumb||`<strong>${title}</strong>`}</div>
+        <div class="header-actions">${actions}</div>
+      </div>
+      ${banner}
+      <div class="content">${body}</div>
+    </div>`;
+}
+function dialog({title, body, actions, danger=false, field=''}){
+  return `<div class="scrim"><div class="dialog ${danger?'danger':''}">
+    <h2>${title}</h2><p>${body}</p>${field}
+    <div class="d-actions">${actions}</div>
+  </div></div>`;
+}
+const HOST_BANNER = `<div class="banner bad"><span class="b-tag">Tailscale off</span><span class="b-msg">Tailscale is off. Start Tailscale to reach your Tailnet.</span>${G('ts-missing','Recheck')}</div>`;
+const CLIENT_BANNER = `<div class="banner bad"><span class="b-tag">Tailscale off</span><span class="b-msg">Tailscale is off. Start Tailscale to reach your Tailnet.</span>${G('ts-missing','Recheck')}</div>`;
+
+const SCREENS = {
+  // ── FIRST RUN ─────────────────────────────────────────────────────────────
+  'welcome': {group:'1 · Host first run', label:'Welcome (issue #19)', role:'Host onboarding', status:'First run', dot:'warn',
+    note:'One line on what TailCloud does + Get started. No sign-in, no terms screen.',
+    html: onboard({step:1, eyebrow:'TailCloud · First run', title:'Your folders, on your other devices.', serif:true,
+      lead:'TailCloud shares folders on this computer with your Tailnet, and lets you send files to people outside it with a link.',
+      actions:`${G('ts-missing','Get started','btn btn-primary')}`,
+      foot:'Requires Tailscale · No accounts, no telemetry, nothing uploaded to us.'})},
+
+  'ts-missing': {group:'1 · Host first run', label:'Tailscale missing / off', role:'Host onboarding', status:'Tailscale required', dot:'bad',
+    note:'Missing install and stopped daemon share one screen; TailCloud never installs Tailscale.',
+    html: onboard({step:2, eyebrow:'TailCloud · Requirements', title:'Tailscale is required',
+      lead:'TailCloud uses your Tailnet to reach your other devices. Install Tailscale and sign in, then check again.',
+      body:`<div class="picker-box"><span class="pb-icon">${I.alert}</span><div><div style="font-weight:600;font-size:13px">Tailscale isn\'t running</div><div class="note-line" style="margin-top:4px">If it is already installed, start it from the menu bar or system tray, then press Recheck.</div></div></div>`,
+      actions:`<a class="btn btn-outline" href="https://tailscale.com/download" target="_blank" rel="noopener">Open tailscale.com/download ↗</a>${G('attach','Recheck','btn btn-primary')}`,
+      foot:'Checking Tailscale… · If still unavailable: “Tailscale is still not available.”'})},
+
+  'attach': {group:'1 · Host first run', label:'Attach a folder (#20)', role:'Host onboarding', status:'Tailscale connected', dot:'',
+    note:'Native folder picker creates the Taildrive share automatically; Not now leads to Home empty state.',
+    html: onboard({step:3, eyebrow:'TailCloud · Step 3 of 4', title:'Attach a folder',
+      lead:'Choose a folder on this computer. It becomes a Shared Folder on your Tailnet — its files stay where they are.',
+      body:`<div class="picker-box"><span class="pb-icon">${I.folder}</span><div><div style="font-weight:600;font-size:13px">Choose a folder on this computer</div><div class="note-line" style="margin-top:4px">Opens your system\'s folder picker. TailCloud creates the Taildrive share automatically; you never type a command.</div></div></div>
+      <p class="note-line">Share names use lowercase letters, _, spaces and (). Other characters become _.</p>`,
+      actions:`${G('attach-loading','Choose folder…','btn btn-primary')}${G('host-home-empty','Not now','btn btn-ghost')}`,
+      foot:'Share-name collisions are resolved automatically.'})},
+
+  'attach-loading': {group:'1 · Host first run', label:'Loading · creating share', role:'Host onboarding', status:'Tailscale connected', dot:'',
+    note:'Loading copy shown only while the real Taildrive share operation is in flight.',
+    html: onboard({step:3, eyebrow:'TailCloud · Step 3 of 4', title:'Attach a folder',
+      lead:'Choose a folder on this computer. It becomes a Shared Folder on your Tailnet — its files stay where they are.',
+      body:`<div class="picker-box"><div><div style="font-weight:600;font-size:13px">Documents</div><div class="note-line" style="margin-top:4px">/home/user/Documents</div></div></div>
+      <div class="status-line"><span class="dot warn"></span>Creating the Taildrive share for Documents…</div>`,
+      actions:`${G('host-home','Skip to Home','btn btn-ghost')}`})},
+
+  'policy': {group:'1 · Host first run', label:'Guided policy step', role:'Host onboarding', status:'Policy missing', dot:'warn',
+    note:'Exact #8 live-probe, member-only JSON snippet; entries are merged into existing policy arrays and never applied by the app. Copy snippet copies this exact text.',
+    html: onboard({step:3, eyebrow:'TailCloud · One-time setup', title:'One Tailnet policy change is needed',
+      lead:'This Host needs Taildrive sharing and access attributes, and your Tailnet needs a grant. Only a Tailnet Owner or Admin can apply this. Merge these entries into the existing nodeAttrs and grants arrays in your tailnet policy file:',
+      body:`<div class="snippet" id="snippet">${POLICY}</div>
+        <div class="status-line"><span class="dot warn"></span>Waiting for Taildrive attributes on this device…</div>`,
+      actions:`<button type="button" class="btn btn-primary" id="copy-snippet">Copy snippet</button>
+        <a class="btn btn-outline" href="https://login.tailscale.com/admin/acls/file" target="_blank" rel="noopener">Open admin policy page ↗</a>
+        ${G('attach','Recheck','btn btn-ghost')}`,
+      foot:'Failed recheck: “Taildrive policy attributes aren\'t active yet. Save the policy and recheck.”'})},
+
+  'funnel': {group:'1 · Host first run', label:'One-time Funnel step · Slice 03 (#23)', role:'Host onboarding', status:'Slice 03 · #23', dot:'warn',
+    note:'SLICE 03 (#23) — live Funnel step belongs to #23; skippable and must not block #20 folder attach. TailCloud supplies the chosen free Funnel port and loopback link server port; never invokes Funnel with omitted ports or any reset command.',
+    html: onboard({step:4, eyebrow:'TailCloud · Slice 03 (#23)', title:'Enable public links once',
+      lead:'Share Links need Tailscale Funnel on this Host. Approve Funnel in your Tailnet once; TailCloud supplies the chosen free Funnel port and the loopback link server port, and keeps public access off until you create a Share Link.',
+      body:`<div style="margin-bottom:10px"><span class="badge slice">Slice 03 · #23</span></div>
+        <div class="field-row"><span class="mono" style="font-size:12px">1.</span><div class="field" id="funnel-cmd">${FUNNEL_CMD_HTML}</div>
+        <button type="button" class="btn btn-outline btn-sm" id="copy-cmd">Copy command</button></div>
+        <p class="note-line" style="margin-top:10px">Run it in a terminal and approve the prompt. Checking Funnel access…</p>
+        <div class="error-line">“Funnel isn\'t enabled for this Tailnet yet.”</div>`,
+      actions:`${G('host-home','Recheck','btn btn-primary')}${G('host-home','Maybe later','btn btn-ghost')}`,
+      foot:'Live Funnel step lands in #23. #20 skips it with Maybe later and never runs Funnel with omitted ports or any reset command.'})},
+
+  // ── HOST ───────────────────────────────────────────────────────────────────
+  'host-home-empty': {group:'2 · Host Home', label:'Home — empty state', role:'Host', status:'Tailscale connected', dot:'',
+    note:'Home holds Shared Folders and Other hosts; a Device with no folders shows the attach empty state.',
+    html: shell({role:'host', section:'home', title:'Home', actions:G('attach','Attach a folder','btn btn-primary'),
+      body:`<div class="section-block">
+          <div class="sect-head"><h2>Shared folders</h2><span class="meta">0</span></div>
+          <div class="empty"><div class="empty-title">No Shared Folders yet</div>
+            <div class="empty-body">Attach a folder to make it available to your Devices on this Tailnet.</div>
+            ${G('attach','Attach a folder','btn btn-primary')}</div>
+        </div>
+        <div class="section-block">
+          <div class="sect-head"><h2>Other hosts</h2><span class="meta">DISCOVERED</span></div>
+          <div class="rows"><div class="row"><span class="dot ok"></span><div class="r-main"><div class="r-title">omarchy</div>
+            <div class="r-sub">Online · 2 Shared Folders</div></div><div class="r-end">${G('client-folders','Open')}</div></div></div>
+          <p class="note-line" style="margin-top:10px">Devices are found automatically. “No hosts found” hint appears when none respond on port 47800.</p>
+        </div>`})},
+
+  'host-home': {group:'2 · Host Home', label:'Home — Shared Folders + links area', role:'Host', status:'Tailscale connected', dot:'',
+    note:'Each Shared Folder card reserves its Links area. Slice 02 renders the area and empty state only; active-link rows are Slice 03 fixtures, not Slice 02 functionality.',
+    html: shell({role:'host', section:'home', title:'Home', actions:G('attach','Attach a folder','btn btn-primary'),
+      body:`<div class="section-block">
+          <div class="sect-head"><h2>Shared folders</h2><span class="meta">2 SHARED</span></div>
+          <div class="card shared">
+            <div class="card-head"><div style="flex:1"><div class="card-title">Documents</div>
+              <div class="card-path">/home/user/Documents · Taildrive: documents</div></div>
+              <span class="badge ok">Shared</span></div>
+            <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+              <div class="sect-head" style="margin-bottom:8px"><h2 style="font-size:12px">Links</h2>
+                <span class="badge slice">Slice 03 fixture</span><span class="meta">2 active (fixture)</span></div>
+              <div class="note-line">Slice 03 fixture · Q3 report · Download · Expires in 6 days</div>
+              <div class="note-line" style="margin-top:3px">Slice 03 fixture · Inbox drop · Drop · Never</div>
+            </div>
+            <div style="display:flex;gap:8px;margin-top:14px">
+              ${G('host-folder','Open','btn btn-outline btn-sm')}${G('host-folder-links','Links','btn btn-outline btn-sm')}${G('remove-confirm','Remove','btn btn-ghost btn-sm')}
+            </div>
+          </div>
+          <div class="card shared">
+            <div class="card-head"><div style="flex:1"><div class="card-title">Photos (2026)</div>
+              <div class="card-path">/mnt/data/Photos (2026) · Taildrive: photos__2026_</div></div>
+              <span class="badge ok">Shared</span></div>
+            <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+              <div class="sect-head" style="margin-bottom:8px"><h2 style="font-size:12px">Links</h2><span class="meta">No Share Links yet</span></div>
+              <div class="note-line">Client link requests are off by default for this Shared Folder.</div>
+            </div>
+            <div style="display:flex;gap:8px;margin-top:14px">
+              ${G('host-folder','Open','btn btn-outline btn-sm')}${G('host-folder-links','Links','btn btn-outline btn-sm')}${G('remove-confirm','Remove','btn btn-ghost btn-sm')}
+            </div>
+          </div>
+        </div>
+        <div class="section-block" style="margin-bottom:0">
+          <div class="sect-head"><h2>Other hosts</h2><span class="meta">DISCOVERED</span></div>
+          <div class="rows"><div class="row click" data-go="client-folders"><span class="dot ok"></span><div class="r-main">
+            <div class="r-title">omarchy</div><div class="r-sub">Online · 2 Shared Folders</div></div>
+            <div class="r-end"><span class="badge ok">Online</span>${G('client-folders','Open')}</div></div>
+            <div class="row off"><span class="dot off"></span><div class="r-main"><div class="r-title">dell-desktop</div>
+              <div class="r-sub">Offline · last seen 12 minutes ago</div></div><div class="r-end">${G('client-files','Open')}</div></div>
+          </div>
+        </div>`})},
+
+  'host-folder': {group:'3 · Host Shared Folder', label:'Folder view — Contents', role:'Host', status:'Tailscale connected', dot:'',
+    note:'Host browses its own Shared Folders from the local filesystem; files stay on disk.',
+    html: shell({role:'host', section:'home',
+      breadcrumb:`${G('host-home','← Home','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>Documents</strong>`,
+      actions:`${G('host-folder-links','Links','btn btn-outline btn-sm')}${G('remove-confirm','Remove folder','btn btn-ghost btn-sm')}`,
+      body:`<div class="note-line" style="margin-bottom:14px">/home/user/Documents · Taildrive: documents · Shared directly from this computer. Changes here happen on disk.</div>
+        <div class="tabs"><div class="tab active">Contents</div><div class="tab" data-go="host-folder-links">Links <span class="badge slice">Slice 03</span></div></div>
+        <table><thead><tr><th>Name</th><th class="num">Size</th><th class="num">Modified</th><th></th></tr></thead>
+          <tbody>
+            <tr><td><span class="tname">${I.folder}Inbox</span></td><td class="num">—</td><td class="num">28 Dec, 09:14</td><td class="num">${I.dots}</td></tr>
+            <tr><td><span class="tname">${I.file}Q3 report.pdf</span></td><td class="num">2.4 MB</td><td class="num">27 Dec, 16:42</td><td class="num">${I.dots}</td></tr>
+            <tr><td><span class="tname">${I.file}notes.md</span></td><td class="num">14 KB</td><td class="num">26 Dec, 11:08</td><td class="num">${I.dots}</td></tr>
+          </tbody></table>
+        <p class="note-line" style="margin-top:12px">Loading folder: “Reading folder…” · Empty folder: “This folder is empty / Add files on this computer, or upload them from a Client on your Tailnet.”</p>`})},
+
+  'host-folder-links': {group:'3 · Host Shared Folder', label:'Folder view — Links tab (Slice 03)', role:'Host', status:'Tailscale connected', dot:'',
+    note:'Reserved tab placeholder so dev-build lays out navigation without building link management.',
+    html: shell({role:'host', section:'home',
+      breadcrumb:`${G('host-home','← Home','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>Documents</strong>`,
+      actions:`${G('host-folder','Contents','btn btn-outline btn-sm')}${G('remove-confirm','Remove folder','btn btn-ghost btn-sm')}`,
+      body:`<div class="tabs"><div class="tab" data-go="host-folder">Contents</div><div class="tab active">Links <span class="badge slice">Slice 03</span></div></div>
+        <div class="placeholder"><span class="badge slice">Placeholder · Slice 03</span>
+          <h3 style="margin-top:14px">Share Links for this Shared Folder</h3>
+          <p>Download Links, Drop Links, Client Link Requests and the activity log are added in Slice 03.</p>
+          <p class="note-line">Client link requests are off by default for every new Shared Folder.</p>
+        </div>`})},
+
+  'host-folder-empty': {group:'3 · Host Shared Folder', label:'Empty folder state', role:'Host', status:'Tailscale connected', dot:'',
+    note:'Empty Shared Folder copy for a freshly attached directory.',
+    html: shell({role:'host', section:'home',
+      breadcrumb:`${G('host-home','← Home','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>New folder</strong>`,
+      body:`<div class="tabs"><div class="tab active">Contents</div><div class="tab" data-go="host-folder-links">Links <span class="badge slice">Slice 03</span></div></div>
+        <div class="empty"><div class="empty-title">This folder is empty</div>
+          <div class="empty-body">Add files on this computer, or upload them from a Client on your Tailnet.</div></div>`})},
+
+  'host-settings': {group:'4 · Host settings & dialogs', label:'Settings (defaults)', role:'Host', status:'Tailscale connected', dot:'',
+    note:'Launch at login is on by default; closing the window keeps the tray app alive.',
+    html: shell({role:'host', section:'settings', title:'Settings',
+      body:`<div class="card">
+          <div class="setting"><div class="s-text"><div class="s-title">Launch at login</div><div class="s-sub">Keeps this Host reachable after you sign in.</div></div><span class="toggle"></span></div>
+          <div class="setting"><div class="s-text"><div class="s-title">Desktop alerts</div><div class="s-sub">Alerts when a Share Link is used or a Link Request is granted.</div></div><span class="toggle"></span></div>
+          <div class="setting"><div class="s-text"><div class="s-title">Tray behaviour</div><div class="s-sub">Closing the window keeps TailCloud running in the tray/menu bar. Quit from the tray stops this Host.</div></div><span class="badge ok">On</span></div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:24px">
+          <p class="note-line">No accounts. No telemetry. Your files stay on this computer.</p>
+          ${G('quit-warn','Quit TailCloud','btn btn-outline btn-sm')}
+        </div>`})},
+
+  'remove-confirm': {group:'4 · Host settings & dialogs', label:'Dialog · Remove folder', role:'Host', status:'Tailscale connected', dot:'',
+    note:'Unshares the Taildrive share; never deletes local files. Cancels back to Home.',
+    html: shell({role:'host', section:'home', title:'Home',
+      body:`<div class="empty" style="opacity:.5">Shared folders list behind dialog</div>`}) +
+      dialog({danger:true, title:'Remove Documents?',
+        body:'This stops sharing the folder with your Tailnet and removes its Taildrive share. Files on this computer are not deleted. Active Share Links for this folder stop working.',
+        actions:`${G('host-home','Cancel','btn btn-outline')}${G('host-home-empty','Remove folder','btn btn-danger')}`})},
+
+  'quit-warn': {group:'4 · Host settings & dialogs', label:'Dialog · Quit with active links', role:'Host', status:'Tailscale connected', dot:'',
+    note:'Shown only when active links would stop working; primary action keeps the app in the tray. The “2” is a Slice 03 fixture for layout only.',
+    html: shell({role:'host', section:'settings', title:'Settings',
+      body:`<div class="empty" style="opacity:.5">Settings behind dialog</div>`}) +
+      dialog({danger:true, title:'Quit TailCloud while 2 Share Links are active?',
+        body:'Quitting takes these links offline immediately. Recipients see an error until you reopen TailCloud.',
+        actions:`${G('host-settings','Keep running in tray','btn btn-primary')}${G('host-home-empty','Quit anyway','btn btn-danger')}`})},
+
+  // ── CLIENT ─────────────────────────────────────────────────────────────────
+  'client-hosts': {group:'5 · Client flow', label:'Devices — Hosts list', role:'Client', status:'Tailscale connected', dot:'',
+    note:'Auto-discovered via LocalAPI status + hello probe on port 47800; Offline hosts retain last seen.',
+    html: shell({role:'client', section:'hosts', title:'Devices', actions:`${G('client-hosts-loading','Refresh','btn btn-outline btn-sm')}`,
+      body:`<div class="section-block">
+          <div class="sect-head"><h2>Hosts on your Tailnet</h2><span class="meta">4 FOUND</span></div>
+          <div class="rows">
+            <div class="row click" data-go="client-folders"><span class="dot ok"></span><div class="r-main">
+              <div class="r-title">omarchy <span class="badge ok">Online</span></div>
+              <div class="r-sub">2 Shared Folders · discovered automatically</div></div>
+              <div class="r-end">${G('client-folders','Open','btn btn-outline btn-sm')}</div></div>
+            <div class="row click" data-go="host-offline"><span class="dot off"></span><div class="r-main">
+              <div class="r-title off" style="color:var(--muted)">dell-desktop <span class="badge">Offline</span></div>
+              <div class="r-sub">last seen 12 minutes ago</div></div>
+              <div class="r-end"><span class="badge">Unreachable</span></div></div>
+            <div class="row click" data-go="taildrive-unreachable"><span class="dot warn"></span><div class="r-main">
+              <div class="r-title">pi-omp <span class="badge warn">Degraded</span></div>
+              <div class="r-sub">1 Shared Folder · Taildrive unreachable</div></div>
+              <div class="r-end">${G('taildrive-unreachable','Open','btn btn-outline btn-sm')}</div></div>
+            <div class="row click" data-go="taildrive-access-denied"><span class="dot bad"></span><div class="r-main">
+              <div class="r-title">nas-mini <span class="badge bad">Access denied</span></div>
+              <div class="r-sub">1 Shared Folder · policy grant missing on this Device</div></div>
+              <div class="r-end">${G('taildrive-access-denied','Open','btn btn-outline btn-sm')}</div></div>
+          </div>
+        </div>
+        <p class="note-line">Browsing needs the Host reachable. Files are not cached offline.</p>`})},
+
+  'client-hosts-empty': {group:'5 · Client flow', label:'Empty · No hosts found', role:'Client', status:'Tailscale connected', dot:'',
+    note:'A non-TailCloud answer on port 47800 is ignored, not shown as a Host.',
+    html: shell({role:'client', section:'hosts', title:'Devices', actions:`${G('client-hosts-loading','Refresh','btn btn-outline btn-sm')}`,
+      body:`<div class="empty"><div class="empty-title">No Hosts found</div>
+        <div class="empty-body">TailCloud finds Hosts automatically on your Tailnet. If none appear, check that Tailscale ACLs or a firewall aren't blocking port 47800.</div>
+        ${G('client-hosts','Refresh','btn btn-outline')}</div>
+        <p class="note-line" style="margin-top:14px">Refresh runs at app start, on Tailscale peer changes and every ~30 s.</p>`})},
+
+  'client-hosts-loading': {group:'5 · Client flow', label:'Loading · discovering Hosts', role:'Client', status:'Tailscale connected', dot:'',
+    note:'Short ~800 ms probe per peer; list is memory-only.',
+    html: shell({role:'client', section:'hosts', title:'Devices', actions:`<button class="btn btn-outline btn-sm" disabled>${I.refresh} Refresh</button>`,
+      body:`<div class="status-line" style="margin-top:4px;margin-bottom:18px"><span class="dot warn"></span>Looking for Hosts on your Tailnet…</div>
+        <div class="rows"><div class="row"><div style="flex:1"><div style="height:10px;background:#E5E0D4;border-radius:2px;width:38%"></div>
+          <div style="height:8px;background:#ECE8DE;border-radius:2px;width:24%;margin-top:8px"></div></div></div>
+          <div class="row"><div style="flex:1"><div style="height:10px;background:#E5E0D4;border-radius:2px;width:30%"></div>
+          <div style="height:8px;background:#ECE8DE;border-radius:2px;width:20%;margin-top:8px"></div></div></div></div>`})},
+
+  'client-folders': {group:'5 · Client flow', label:'Host → Shared Folders', role:'Client', status:'Tailscale connected', dot:'',
+    note:'Client browses the Host\'s Taildrive shares; a missing share is marked Unavailable, never auto-deleted.',
+    html: shell({role:'client', section:'hosts',
+      breadcrumb:`${G('client-hosts','← Devices','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>omarchy</strong> <span class="badge ok">Online</span>`,
+      actions:`${G('taildrive-unreachable','Refresh','btn btn-outline btn-sm')}`,
+      body:`<div class="sect-head"><h2>Shared folders</h2><span class="meta">2 ON THIS HOST</span></div>
+        <div class="rows">
+          <div class="row click" data-go="client-files"><div class="r-main"><div class="r-title">${I.folder}Documents</div>
+            <div class="r-sub">Taildrive share: documents</div></div><div class="r-end">${G('client-files','Open')}</div></div>
+          <div class="row click" data-go="client-files"><div class="r-main"><div class="r-title">${I.folder}Photos (2026)</div>
+            <div class="r-sub">Taildrive share: photos__2026_</div></div><div class="r-end">${G('client-files','Open')}</div></div>
+        </div>
+        <div class="section-block" style="margin-top:26px;margin-bottom:0">
+          <div class="sect-head"><h2>Unavailable</h2><span class="meta">MISSING SHARE</span></div>
+          <div class="rows"><div class="row unavail"><div class="r-main"><div class="r-title">${I.folder}Archive</div>
+            <div class="r-sub">This folder's Taildrive share is missing on the Host. It is not removed automatically.</div></div>
+            <div class="r-end"><span class="badge bad">Unavailable</span></div></div></div>
+        </div>
+        <p class="note-line" style="margin-top:16px">Empty Host: “This Host has no Shared Folders yet.” · Loading: “Loading Shared Folders…”</p>`})},
+
+  'client-files': {group:'5 · Client flow', label:'File browser + actions', role:'Client', status:'Tailscale connected', dot:'',
+    note:'Name, Size, Modified; download/open, upload multi-select, new folder, rename, delete with confirm. No offline cache.',
+    html: shell({role:'client', section:'hosts',
+      breadcrumb:`${G('client-hosts','← omarchy','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>Documents</strong>`,
+      actions:`${G('client-files','Upload','btn btn-outline btn-sm')}${G('new-folder','New folder','btn btn-primary btn-sm')}${G('client-hosts-loading','Refresh','btn btn-ghost btn-sm')}`,
+      body:`<p class="note-line" style="margin-bottom:14px">Upload opens a native multi-select picker: “Select one or more files to upload to this folder.”</p>
+        <table><thead><tr><th>Name</th><th class="num">Size</th><th class="num">Modified</th><th></th></tr></thead>
+          <tbody>
+            <tr><td><span class="tname">${I.folder}Inbox</span></td><td class="num">—</td><td class="num">28 Dec, 09:14</td><td class="num">${G('delete-confirm',I.dots,'btn btn-ghost btn-sm')}</td></tr>
+            <tr><td><span class="tname">${I.file}Q3 report.pdf</span></td><td class="num">2.4 MB</td><td class="num">27 Dec, 16:42</td><td class="num">${G('rename',I.dots,'btn btn-ghost btn-sm')}</td></tr>
+            <tr><td><span class="tname">${I.file}notes.md</span></td><td class="num">14 KB</td><td class="num">26 Dec, 11:08</td><td class="num">${G('delete-confirm',I.dots,'btn btn-ghost btn-sm')}</td></tr>
+          </tbody></table>
+        <p class="note-line" style="margin-top:12px">Row menu: Download / Open (system default app — no in-app preview or editing) · Rename · Delete · Loading: “Loading folder…”</p>`})},
+
+  'client-files-empty': {group:'5 · Client flow', label:'Empty folder (Client)', role:'Client', status:'Tailscale connected', dot:'',
+    note:'No move, copy, batch operations, offline cache or in-app editing in v1.',
+    html: shell({role:'client', section:'hosts',
+      breadcrumb:`${G('client-hosts','← omarchy','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>Inbox</strong>`,
+      actions:`${G('client-files','Upload','btn btn-outline btn-sm')}${G('new-folder','New folder','btn btn-primary btn-sm')}`,
+      body:`<div class="empty"><div class="empty-title">This folder is empty</div>
+        <div class="empty-body">Upload files or create a folder.</div>
+        <div style="display:flex;gap:8px">${G('client-files','Upload','btn btn-primary')}${G('new-folder','New folder','btn btn-outline')}</div></div>`})},
+
+  'new-folder': {group:'5 · Client flow', label:'Dialog · New folder', role:'Client', status:'Tailscale connected', dot:'',
+    note:'Single text field; Create is disabled until a name is entered.',
+    html: shell({role:'client', section:'hosts', title:'Documents', body:`<div class="empty" style="opacity:.5">File list behind dialog</div>`}) +
+      dialog({title:'New folder', body:'Create a folder inside Documents on omarchy.',
+        field:'<div class="field">Folder name</div>',
+        actions:`${G('client-files','Cancel','btn btn-outline')}${G('client-files','Create','btn btn-primary')}`})},
+
+  'rename': {group:'5 · Client flow', label:'Dialog · Rename', role:'Client', status:'Tailscale connected', dot:'',
+    note:'Rename is a MOVE operation over Taildrive; no move/copy UI is offered.',
+    html: shell({role:'client', section:'hosts', title:'Documents', body:`<div class="empty" style="opacity:.5">File list behind dialog</div>`}) +
+      dialog({title:'Rename Q3 report.pdf', body:'The file keeps its contents and stays in Documents.',
+        field:'<div class="field">Q3 report v2.pdf</div>',
+        actions:`${G('client-files','Cancel','btn btn-outline')}${G('client-files','Save','btn btn-primary')}`})},
+
+  'delete-confirm': {group:'5 · Client flow', label:'Dialog · Delete confirm', role:'Client', status:'Tailscale connected', dot:'',
+    note:'Permanent delete with no trash or undo; Cancel is the default focus.',
+    html: shell({role:'client', section:'hosts', title:'Documents', body:`<div class="empty" style="opacity:.5">File list behind dialog</div>`}) +
+      dialog({danger:true, title:'Delete notes.md?',
+        body:'This permanently deletes the item from the Shared Folder. There is no trash or undo.',
+        actions:`${G('client-files','Cancel','btn btn-outline')}${G('client-files-empty','Delete','btn btn-danger')}`})},
+
+  // ── UNAVAILABLE STATES ─────────────────────────────────────────────────────
+  'ts-off-host': {group:'6 · Unavailable states', label:'Tailscale off banner (Host)', role:'Host', status:'Tailscale off', dot:'bad',
+    note:'Top banner on every Host screen; Recheck leads to the Tailscale check screen.',
+    html: shell({role:'host', section:'home', title:'Home', banner:HOST_BANNER,
+      body:`<div class="empty"><div class="empty-title">Host unreachable while Tailscale is off</div>
+        <div class="empty-body">Start Tailscale, then press Recheck. Shared Folders and Share Links resume when it returns.</div></div>`})},
+
+  'ts-off-client': {group:'6 · Unavailable states', label:'Tailscale off banner (Client)', role:'Client', status:'Tailscale off', dot:'bad',
+    note:'Same banner placement on the Client shell; browsing needs Tailscale.',
+    html: shell({role:'client', section:'hosts', title:'Devices', banner:CLIENT_BANNER,
+      body:`<div class="empty"><div class="empty-title">Devices unavailable</div>
+        <div class="empty-body">Start Tailscale to discover Hosts and reach their Shared Folders.</div>
+        ${G('client-hosts','Recheck','btn btn-primary')}</div>`})},
+
+  'port-busy': {group:'6 · Unavailable states', label:'Port 47800 busy (Host)', role:'Host', status:'Port in use', dot:'bad',
+    note:'Fixed port is required for discovery; TailCloud never auto-switches ports.',
+    html: onboard({step:3, eyebrow:'TailCloud · Startup error', title:'Port 47800 is in use',
+      lead:'TailCloud needs port 47800 on your Tailscale address so other Devices can find this Host. Another program is using it; TailCloud will not switch ports. Free the port and try again.',
+      body:`<div class="status-line"><span class="dot bad"></span>Checking port 47800… · “Port 47800 is still in use.”</div>`,
+      actions:`${G('host-home','Recheck','btn btn-primary')}`,
+      foot:'ACLs or a host firewall blocking 47800 show as “No hosts found” on Clients instead.'})},
+
+  'taildrive-unreachable': {group:'6 · Unavailable states', label:'Taildrive unreachable + Retry', role:'Client', status:'Degraded', dot:'warn',
+    note:'Error + Retry only; no fallback transport, per ADR 0002.',
+    html: shell({role:'client', section:'hosts',
+      breadcrumb:`${G('client-hosts','← Devices','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>pi-omp</strong> <span class="badge warn">Degraded</span>`,
+      body:`<div class="banner bad" style="border-radius:8px;border:1px solid var(--line);border-left:3px solid var(--danger);margin-bottom:18px">
+          <span class="b-tag">Taildrive</span><span class="b-msg"><strong>Taildrive is unreachable</strong><br>
+          <span class="muted">TailCloud couldn't reach Taildrive on this Device. No fallback transport is used.</span></span>
+          ${G('client-folders','Retry','btn btn-outline btn-sm')}</div>
+        <div class="empty"><div class="empty-title">Shared folders can't be loaded</div>
+          <div class="empty-body">Check that Tailscale is connected on both Devices and that Taildrive policy attributes are active.</div></div>`})},
+
+  'taildrive-access-denied': {group:'6 · Unavailable states', label:'Taildrive access denied / missing grant', role:'Client', status:'Access denied', dot:'bad',
+    note:'Distinct permission failure (review B3), not an empty folder or a transient network error. Points to the member-only Tailnet policy grant from the Host setup step and offers Retry.',
+    html: shell({role:'client', section:'hosts',
+      breadcrumb:`${G('client-hosts','← Devices','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>nas-mini</strong> <span class="badge bad">Access denied</span>`,
+      body:`<div class="banner bad" style="border-radius:8px;border:1px solid var(--line);border-left:3px solid var(--danger);margin-bottom:18px">
+          <span class="b-tag">Permission</span><span class="b-msg"><strong>Not permitted to read this Host's Shared Folders</strong><br>
+          <span class="muted">This Device is not permitted to read the Host's Shared Folders. The Host Owner needs to add the member-only Tailnet policy grant shown in the Host's setup step, then save the policy.</span></span>
+          ${G('policy','Retry','btn btn-outline btn-sm')}</div>
+        <div class="placeholder"><span class="badge bad">Access denied</span>
+          <h3 style="margin-top:14px">Policy grant required</h3>
+          <p>This is a permission decision, not an empty folder and not a temporary connection problem. Ask the Host Owner to merge the member-only <span class="mono">nodeAttrs</span> and <span class="mono">grants</span> entries from the Host's guided setup step into the Tailnet policy file.</p>
+          ${G('client-hosts','← Back to Devices','btn btn-outline btn-sm')}
+          ${G('policy','View policy snippet (Host setup)','btn btn-ghost btn-sm')}</div>`})},
+
+  'host-offline': {group:'6 · Unavailable states', label:'Host offline / no offline cache', role:'Client', status:'Tailscale connected', dot:'',
+    note:'Offline Hosts stay listed with last seen; browsing needs a reachable Host.',
+    html: shell({role:'client', section:'hosts',
+      breadcrumb:`${G('client-hosts','← Devices','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>dell-desktop</strong> <span class="badge">Offline</span>`,
+      body:`<div class="empty"><div class="empty-title">dell-desktop is offline</div>
+        <div class="empty-body">Last seen 12 minutes ago. Files aren't cached offline, so its Shared Folders can't be browsed right now.</div>
+        ${G('client-hosts','Retry','btn btn-outline')}</div>`})},
+
+  'no-offline-cache': {group:'6 · Unavailable states', label:'No offline cache note', role:'Client', status:'Tailscale connected', dot:'',
+    note:'Explicit absence state when a connection drops mid-browse; no local copy is served.',
+    html: shell({role:'client', section:'hosts',
+      breadcrumb:`${G('client-hosts','← Devices','btn btn-ghost btn-sm')}<span class="sep">/</span><strong>Documents</strong> <span class="badge bad">Disconnected</span>`,
+      body:`<div class="banner bad" style="border-radius:8px;border:1px solid var(--line);border-left:3px solid var(--danger);margin-bottom:18px">
+          <span class="b-tag">Connection lost</span><span class="b-msg">The Host went offline while you were browsing. No offline cache is available in v1.</span>
+          ${G('client-files','Retry','btn btn-outline btn-sm')}</div>
+        <div class="placeholder"><h3>Only live Host browsing</h3>
+          <p>TailCloud reads and writes directly over Taildrive. Nothing is copied to this Device, so folders disappear when the Host is unreachable.</p>
+          ${G('client-hosts','Back to Devices','btn btn-outline btn-sm')}</div>`})}
+};
+
+const order = Object.keys(SCREENS);
+const sel = document.getElementById('screen-select');
+const app = document.getElementById('app');
+let current = 'welcome';
+
+for (const [i, id] of order.entries()) {
+  const s = SCREENS[id];
+  const opt = document.createElement('option');
+  opt.value = id;
+  opt.textContent = `${s.group} — ${s.label}`;
+  sel.appendChild(opt);
+}
+function render(id){
+  if(!SCREENS[id]) id = 'welcome';
+  current = id;
+  const s = SCREENS[id];
+  sel.value = id;
+  if(location.hash.slice(1) !== id) history.replaceState(null, '', '#' + id);
+  document.getElementById('tb-status').innerHTML = `<span class="dot ${s.dot||''}"></span>${s.status}`;
+  document.getElementById('note-tag').textContent = `${s.role.toUpperCase()} · ${s.label}`;
+  document.getElementById('note-text').textContent = s.note;
+  app.innerHTML = s.html;
+  document.getElementById('prev').disabled = order.indexOf(id) === 0;
+  document.getElementById('next').disabled = order.indexOf(id) === order.length - 1;
+  const copySnippet = document.getElementById('copy-snippet');
+  if(copySnippet) copySnippet.addEventListener('click', () => {
+    window.__lastCopied = POLICY;
+    navigator.clipboard?.writeText(POLICY).catch(()=>{});
+    copySnippet.textContent = 'Copied';
+    setTimeout(()=>copySnippet.textContent = 'Copy snippet', 1200);
+  });
+  const copyCmd = document.getElementById('copy-cmd');
+  if(copyCmd) copyCmd.addEventListener('click', () => {
+    window.__lastCopied = FUNNEL_CMD;
+    navigator.clipboard?.writeText(FUNNEL_CMD).catch(()=>{});
+    copyCmd.textContent = 'Copied';
+    setTimeout(()=>copyCmd.textContent = 'Copy command', 1200);
+  });
+}
+sel.addEventListener('change', e => render(e.target.value));
+document.getElementById('prev').addEventListener('click', () => render(order[order.indexOf(current)-1]));
+document.getElementById('next').addEventListener('click', () => render(order[order.indexOf(current)+1]));
+app.addEventListener('click', e => {
+  const target = e.target.closest('[data-go]');
+  if(target) render(target.getAttribute('data-go'));
+});
+document.addEventListener('keydown', e => {
+  if(e.target.tagName === 'SELECT') return;
+  if(e.key === 'ArrowLeft') render(order[order.indexOf(current)-1]);
+  if(e.key === 'ArrowRight') render(order[order.indexOf(current)+1]);
+});
+render(location.hash.slice(1) || 'welcome');
+window.addEventListener('hashchange', () => render(location.hash.slice(1) || 'welcome'));
+</script>
+</body>
+</html>
