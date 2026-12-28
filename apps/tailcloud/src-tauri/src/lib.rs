@@ -7,11 +7,12 @@
 mod platform;
 mod smoke;
 
+use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -25,7 +26,8 @@ use tailcloud_core::discovery::{
 };
 use tailcloud_core::hello::HelloPayload;
 use tailcloud_core::host::{
-    attach_folder as core_attach_folder, remove_folder as core_remove_folder,
+    attach_folder as core_attach_folder, list_local_folder, remove_folder as core_remove_folder,
+    shared_folder_availability, LocalEntry,
 };
 use tailcloud_core::links::{quit_warning, ActiveLinks, NoActiveLinks};
 use tailcloud_core::service::{
@@ -33,6 +35,9 @@ use tailcloud_core::service::{
     HOST_SERVICE_PORT,
 };
 use tailcloud_core::store::{SharedFolder, Store, StoreError};
+use tailcloud_core::taildrive::{
+    validate_item_name, TaildriveClient, TaildriveConfig, TaildriveError, WebDavEntry,
+};
 use tailcloud_core::tailscale::{
     check_readiness as core_check_readiness, CliTailscale, Readiness, TailscaleAdapter,
     TailscaleAvailability, TailscaleError,
@@ -77,6 +82,7 @@ pub struct AppState {
     quitting: AtomicBool,
     clock: Arc<dyn Clock>,
     discovery: Arc<Discovery>,
+    taildrive: TaildriveClient,
     host_service: Mutex<HostServiceManager>,
 }
 
@@ -101,14 +107,47 @@ pub struct SharedFolderDto {
     shared_folder_id: String,
     name: String,
     path: String,
+    available: bool,
 }
 
-impl From<SharedFolder> for SharedFolderDto {
-    fn from(folder: SharedFolder) -> Self {
+impl SharedFolderDto {
+    fn new(folder: SharedFolder, available: bool) -> Self {
         Self {
             shared_folder_id: folder.share_name,
             name: folder.name,
             path: folder.path,
+            available,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntryDto {
+    name: String,
+    is_dir: bool,
+    size: Option<u64>,
+    modified: Option<String>,
+}
+
+impl From<WebDavEntry> for FileEntryDto {
+    fn from(entry: WebDavEntry) -> Self {
+        Self {
+            name: entry.name,
+            is_dir: entry.is_dir,
+            size: entry.size,
+            modified: entry.modified,
+        }
+    }
+}
+
+impl From<LocalEntry> for FileEntryDto {
+    fn from(entry: LocalEntry) -> Self {
+        Self {
+            name: entry.name,
+            is_dir: entry.is_dir,
+            size: entry.size,
+            modified: entry.modified,
         }
     }
 }
@@ -154,6 +193,7 @@ pub struct BootstrapDto {
     folders: Vec<SharedFolderDto>,
     settings: SettingsDto,
     tailscale_available: bool,
+    tailscale_state: String,
     host_service: String,
     hosts: Vec<HostDto>,
 }
@@ -275,6 +315,67 @@ fn discovery_config_from_env() -> DiscoveryConfig {
         }
     }
     config
+}
+
+fn taildrive_config_from_env() -> TaildriveConfig {
+    let mut config = TaildriveConfig::default();
+    // Smoke/test fixture hook: loopback stub WebDAV server base URL.
+    if let Ok(base) = std::env::var("TAILCLOUD_TAILDRIVE_BASE_URL") {
+        if !base.trim().is_empty() {
+            config.base_url = base.trim().to_string();
+        }
+    }
+    if let Ok(ms) = std::env::var("TAILCLOUD_TAILDRIVE_TIMEOUT_MS") {
+        if let Ok(ms) = ms.parse::<u64>() {
+            config.timeout = Duration::from_millis(ms);
+        }
+    }
+    config
+}
+
+fn map_taildrive_error(err: TaildriveError) -> CommandError {
+    let code = match &err {
+        TaildriveError::AccessDenied => "access_denied",
+        TaildriveError::NotFound(_) => "not_found",
+        TaildriveError::Unreachable(_) => "unreachable",
+        TaildriveError::InvalidResponse(_) => "invalid_response",
+        TaildriveError::InvalidName(_) => "invalid_name",
+        TaildriveError::Conflict(_) => "conflict",
+        TaildriveError::Io(_) => "io_error",
+    };
+    CommandError::new(code, err.to_string())
+}
+
+/// Client browsing context from the local Tailscale status: `<tailnet>` is
+/// `CurrentTailnet.Name` (never LoginName/MagicDNS suffix), `<machine>` is
+/// the Host's MagicDNS machine segment.
+fn client_context(
+    state: &AppState,
+    host_magic_dns: &str,
+) -> Result<(String, String), CommandError> {
+    let status = state
+        .tailscale
+        .status()
+        .map_err(|err| CommandError::new("tailscale_unavailable", err.to_string()))?;
+    if status.tailnet_name.is_empty() {
+        return Err(CommandError::new(
+            "tailscale_unavailable",
+            "Tailscale status has no CurrentTailnet.Name.",
+        ));
+    }
+    let machine = host_magic_dns
+        .trim_end_matches('.')
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if machine.is_empty() {
+        return Err(CommandError::new(
+            "invalid_host",
+            "Host MagicDNS name is empty.",
+        ));
+    }
+    Ok((status.tailnet_name, machine.to_string()))
 }
 
 fn set_host_service_state(state: &AppState, next: HostServiceState) {
@@ -413,7 +514,24 @@ fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, CommandError> {
         "welcome"
     };
     let host_service = ensure_host_service_state(&state);
-    let tailscale_available = state.tailscale.status().is_ok();
+    let tailscale_state = match state.tailscale.status() {
+        Ok(_) => "connected",
+        Err(TailscaleError::NotFound) => "missing",
+        Err(TailscaleError::NotRunning) => "not_running",
+        Err(_) => "error",
+    };
+    let tailscale_available = tailscale_state == "connected";
+    let availability = shared_folder_availability(state.tailscale.as_ref(), &folders);
+    let folder_dtos = folders
+        .into_iter()
+        .map(|folder| {
+            let available = availability
+                .get(&folder.share_name)
+                .copied()
+                .unwrap_or(true);
+            SharedFolderDto::new(folder, available)
+        })
+        .collect();
     let hosts = state
         .discovery
         .snapshot()
@@ -422,9 +540,10 @@ fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, CommandError> {
         .collect();
     Ok(BootstrapDto {
         start_screen: start_screen.into(),
-        folders: folders.into_iter().map(SharedFolderDto::from).collect(),
+        folders: folder_dtos,
         settings,
         tailscale_available,
+        tailscale_state: tailscale_state.into(),
         host_service: host_service.as_str().into(),
         hosts,
     })
@@ -535,7 +654,7 @@ fn attach_folder(
     };
     // The Host role begins with the first Shared Folder: start 47800.
     let _ = ensure_host_service_state(&state);
-    Ok(folder.into())
+    Ok(SharedFolderDto::new(folder, true))
 }
 
 #[tauri::command]
@@ -605,6 +724,181 @@ fn copy_text(text: String, app: AppHandle) -> Result<(), CommandError> {
 }
 
 #[tauri::command]
+fn client_list_shares(
+    host: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, CommandError> {
+    let (tailnet, machine) = client_context(&state, &host)?;
+    let shares = state
+        .taildrive
+        .discover_shares(&tailnet, &machine)
+        .map_err(map_taildrive_error)?;
+    Ok(shares.into_iter().map(|entry| entry.name).collect())
+}
+
+#[tauri::command]
+fn client_list_folder(
+    host: String,
+    share: String,
+    path: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<FileEntryDto>, CommandError> {
+    let (tailnet, machine) = client_context(&state, &host)?;
+    let entries = state
+        .taildrive
+        .list_directory(&tailnet, &machine, &share, &path)
+        .map_err(map_taildrive_error)?;
+    Ok(entries.into_iter().map(FileEntryDto::from).collect())
+}
+
+#[tauri::command]
+fn client_download_file(
+    host: String,
+    share: String,
+    path: Vec<String>,
+    name: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    validate_item_name(&name).map_err(map_taildrive_error)?;
+    let (tailnet, machine) = client_context(&state, &host)?;
+    let mut relative = path;
+    relative.push(name.clone());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let downloads_dir = std::env::temp_dir()
+        .join("app.tailcloud")
+        .join("downloads")
+        .join(format!("{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&downloads_dir)
+        .map_err(|err| CommandError::new("io_error", err.to_string()))?;
+    let destination = downloads_dir.join(&name);
+    state
+        .taildrive
+        .download_file(&tailnet, &machine, &share, &relative, &destination)
+        .map_err(map_taildrive_error)?;
+    app.opener()
+        .open_path(destination.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|err| CommandError::new("open_failed", err.to_string()))
+}
+
+#[tauri::command]
+async fn pick_upload_files(app: AppHandle) -> Result<Vec<String>, CommandError> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_title("Select one or more files to upload to this folder.")
+        .pick_files(move |paths| {
+            let _ = sender.send(paths);
+        });
+    let picked = tauri::async_runtime::spawn_blocking(move || receiver.recv().ok().flatten())
+        .await
+        .map_err(|err| CommandError::new("picker_failed", err.to_string()))?;
+    let Some(picked) = picked else {
+        return Ok(Vec::new());
+    };
+    let mut paths = Vec::new();
+    for file_path in picked {
+        let path = file_path
+            .into_path()
+            .map_err(|err| CommandError::new("picker_failed", err.to_string()))?;
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    Ok(paths)
+}
+
+#[tauri::command]
+fn client_upload_file(
+    host: String,
+    share: String,
+    path: Vec<String>,
+    local_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    let (tailnet, machine) = client_context(&state, &host)?;
+    let local = Path::new(&local_path);
+    if !local.is_file() {
+        return Err(CommandError::new(
+            "not_a_file",
+            format!("Not a file: {local_path}"),
+        ));
+    }
+    state
+        .taildrive
+        .upload_file(&tailnet, &machine, &share, &path, local)
+        .map_err(map_taildrive_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn client_create_folder(
+    host: String,
+    share: String,
+    path: Vec<String>,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    let (tailnet, machine) = client_context(&state, &host)?;
+    state
+        .taildrive
+        .create_folder(&tailnet, &machine, &share, &path, &name)
+        .map_err(map_taildrive_error)
+}
+
+#[tauri::command]
+fn client_rename_item(
+    host: String,
+    share: String,
+    path: Vec<String>,
+    old_name: String,
+    new_name: String,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    let (tailnet, machine) = client_context(&state, &host)?;
+    state
+        .taildrive
+        .rename_item(&tailnet, &machine, &share, &path, &old_name, &new_name)
+        .map_err(map_taildrive_error)
+}
+
+#[tauri::command]
+fn client_delete_item(
+    host: String,
+    share: String,
+    path: Vec<String>,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    let (tailnet, machine) = client_context(&state, &host)?;
+    state
+        .taildrive
+        .delete_item(&tailnet, &machine, &share, &path, &name)
+        .map_err(map_taildrive_error)
+}
+
+#[tauri::command]
+fn list_host_folder(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<FileEntryDto>, CommandError> {
+    let folder = {
+        let store = state.store.lock().map_err(|_| lock_error())?;
+        let folders = store.shared_folders().map_err(store_error)?;
+        folders
+            .into_iter()
+            .find(|folder| folder.share_name == id)
+            .ok_or_else(|| {
+                CommandError::new("not_found", "That Shared Folder is no longer listed.")
+            })?
+    };
+    let entries = list_local_folder(Path::new(&folder.path))
+        .map_err(|err| CommandError::new("read_failed", err.to_string()))?;
+    Ok(entries.into_iter().map(FileEntryDto::from).collect())
+}
+
+#[tauri::command]
 fn request_quit(app: AppHandle, state: State<'_, AppState>) -> QuitResponse {
     match quit_warning(state.active_links.as_ref()) {
         None => {
@@ -642,6 +936,7 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         discovery_config_from_env(),
         clock.clone(),
     ));
+    let taildrive = TaildriveClient::new(taildrive_config_from_env());
     let state = AppState {
         store,
         tailscale,
@@ -650,6 +945,7 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         quitting: AtomicBool::new(false),
         clock,
         discovery,
+        taildrive,
         host_service: Mutex::new(HostServiceManager {
             state: HostServiceState::Stopped,
             running: None,
@@ -721,6 +1017,15 @@ pub fn run() {
             attach_folder,
             complete_onboarding,
             remove_folder,
+            client_list_shares,
+            client_list_folder,
+            client_download_file,
+            pick_upload_files,
+            client_upload_file,
+            client_create_folder,
+            client_rename_item,
+            client_delete_item,
+            list_host_folder,
             set_launch_at_login,
             set_alerts_enabled,
             open_external,

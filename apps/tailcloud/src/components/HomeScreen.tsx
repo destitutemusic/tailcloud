@@ -6,6 +6,8 @@ interface HomeScreenProps {
   hosts: HostInfo[];
   onAttach: () => void;
   onRemove: (folder: SharedFolder) => void;
+  onOpenFolder: (folder: SharedFolder, tab: "contents" | "links") => void;
+  onOpenHost: (host: HostInfo) => void;
   attachingFolderName: string | null;
   attachError: string | null;
   attachBusy: boolean;
@@ -16,6 +18,8 @@ export function HomeScreen({
   hosts,
   onAttach,
   onRemove,
+  onOpenFolder,
+  onOpenHost,
   attachingFolderName,
   attachError,
   attachBusy,
@@ -72,8 +76,18 @@ export function HomeScreen({
                       Taildrive: {folder.sharedFolderId}
                     </div>
                   </div>
-                  <span className="badge ok">Shared</span>
+                  {folder.available === false ? (
+                    <span className="badge bad">Unavailable</span>
+                  ) : (
+                    <span className="badge ok">Shared</span>
+                  )}
                 </div>
+                {folder.available === false ? (
+                  <p className="note-line" style={{ marginTop: 10 }}>
+                    This folder&apos;s Taildrive share is missing on the Host.
+                    It is not removed automatically.
+                  </p>
+                ) : null}
                 <div className="card-links">
                   <div className="sect-head">
                     <h2>Links</h2>
@@ -85,6 +99,20 @@ export function HomeScreen({
                   </p>
                 </div>
                 <div className="card-actions">
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => onOpenFolder(folder, "contents")}
+                  >
+                    Open
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => onOpenFolder(folder, "links")}
+                  >
+                    Links
+                  </button>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
@@ -112,7 +140,7 @@ export function HomeScreen({
             </div>
           </div>
         ) : (
-          <HostsList hosts={hosts} />
+          <HostsList hosts={hosts} onOpen={onOpenHost} />
         )}
       </section>
     </>

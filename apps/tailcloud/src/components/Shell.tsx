@@ -7,9 +7,12 @@ interface ShellProps {
   folderCount: number;
   hostCount: number;
   tailscaleAvailable: boolean;
+  tailscaleMissing?: boolean;
+  onOpenDownload?: () => void;
   onNavigate: (section: HostSection) => void;
   onRecheckTailscale: () => void;
-  title: string;
+  title?: string;
+  header?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
 }
@@ -19,9 +22,12 @@ export function Shell({
   folderCount,
   hostCount,
   tailscaleAvailable,
+  tailscaleMissing = false,
+  onOpenDownload,
   onNavigate,
   onRecheckTailscale,
   title,
+  header,
   actions,
   children,
 }: ShellProps) {
@@ -95,7 +101,7 @@ export function Shell({
       </aside>
       <div className="main">
         <header className="header">
-          <h1 className="header-title">{title}</h1>
+          {header ?? <h1 className="header-title">{title}</h1>}
           {actions ? <div className="header-actions">{actions}</div> : null}
         </header>
         {!tailscaleAvailable ? (
@@ -104,6 +110,15 @@ export function Shell({
             <span className="b-msg">
               Tailscale is off. Start Tailscale to reach your Tailnet.
             </span>
+            {tailscaleMissing && onOpenDownload ? (
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={onOpenDownload}
+              >
+                Open tailscale.com/download
+              </button>
+            ) : null}
             <button
               type="button"
               className="btn btn-outline btn-sm"

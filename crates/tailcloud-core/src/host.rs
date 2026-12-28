@@ -5,10 +5,13 @@
 //! runs `tailscale drive share`, and records the Shared Folder only after the
 //! command succeeds. Removing does the reverse with `tailscale drive unshare`.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
+use crate::clock::format_display_time;
 use crate::store::{SharedFolder, Store, StoreError};
 use crate::tailscale::{check_readiness, Readiness, TailscaleAdapter, TailscaleError};
 
@@ -190,4 +193,77 @@ pub fn attribute_caller(
     Ok(Caller {
         login_name: identity.login_name,
     })
+}
+
+/// One entry from a Host Shared Folder's local filesystem listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+    pub modified: Option<String>,
+    pub modified_epoch: Option<i64>,
+}
+
+/// Lists a local directory for Host Contents (read-only). Folders first, then
+/// case-insensitive name; folders report no size.
+pub fn list_local_folder(path: &Path) -> Result<Vec<LocalEntry>, std::io::Error> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let metadata = entry
+            .metadata()
+            .or_else(|_| fs::symlink_metadata(entry.path()))?;
+        let is_dir = metadata.is_dir();
+        let size = if is_dir { None } else { Some(metadata.len()) };
+        let modified_epoch = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64);
+        let modified = modified_epoch.map(format_display_time);
+        entries.push(LocalEntry {
+            name,
+            is_dir,
+            size,
+            modified,
+            modified_epoch,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
+/// Marks stored Shared Folders whose Taildrive share is no longer in
+/// `tailscale drive list` as unavailable. Never auto-removes the local record;
+/// if `drive list` fails (Tailscale unavailable), availability is left true
+/// rather than falsely marking shares missing.
+pub fn shared_folder_availability(
+    adapter: &dyn TailscaleAdapter,
+    folders: &[SharedFolder],
+) -> BTreeMap<String, bool> {
+    match adapter.drive_list() {
+        Ok(shares) => {
+            let names: HashSet<String> = shares.into_iter().map(|share| share.name).collect();
+            folders
+                .iter()
+                .map(|folder| {
+                    (
+                        folder.share_name.clone(),
+                        names.contains(&folder.share_name),
+                    )
+                })
+                .collect()
+        }
+        Err(_) => folders
+            .iter()
+            .map(|folder| (folder.share_name.clone(), true))
+            .collect(),
+    }
 }
