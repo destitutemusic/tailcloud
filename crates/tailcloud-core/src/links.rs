@@ -1393,29 +1393,13 @@ fn parse_password_form(body: &[u8]) -> String {
     String::new()
 }
 
-fn request_is_https(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("https")
-        })
-        .unwrap_or(false)
-}
-
-fn session_cookie_header(value: &str, link_token: &str, secure: bool) -> String {
-    let mut cookie = format!(
-        "{SESSION_COOKIE_NAME}={value}; Path=/s/{link_token}; Max-Age={PASSWORD_SESSION_TTL_SECS}; HttpOnly; SameSite=Lax"
-    );
-    if secure {
-        cookie.push_str("; Secure");
-    }
-    cookie
+fn session_cookie_header(value: &str, link_token: &str) -> String {
+    // Public links are only served through Tailscale Serve/Funnel over HTTPS
+    // (the link server itself binds loopback), so the session cookie is always
+    // Secure. Do not let a client-supplied proxy header weaken it.
+    format!(
+        "{SESSION_COOKIE_NAME}={value}; Path=/s/{link_token}; Max-Age={PASSWORD_SESSION_TTL_SECS}; HttpOnly; SameSite=Lax; Secure"
+    )
 }
 
 fn password_lockout_message(remaining_secs: i64) -> String {
@@ -1647,11 +1631,7 @@ async fn handle_link_request(
                             return plain_404();
                         }
                     }
-                    let cookie = session_cookie_header(
-                        &session_token,
-                        &link.token,
-                        request_is_https(headers),
-                    );
+                    let cookie = session_cookie_header(&session_token, &link.token);
                     return redirect_with_cookie(raw_path, Some(&cookie));
                 }
                 let locked = {

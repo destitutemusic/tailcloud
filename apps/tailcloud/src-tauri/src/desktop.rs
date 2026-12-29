@@ -49,7 +49,8 @@ use tailcloud_core::service::{
     HOST_SERVICE_PORT,
 };
 use tailcloud_core::store::{
-    LinkEvent, LinkRequestPolicy, ShareLink, SharedFolder, Store, StoreError, KIND_DROP,
+    prepare_private_data_dir, LinkEvent, LinkRequestPolicy, ShareLink, SharedFolder, Store,
+    StoreError, KIND_DROP,
 };
 use tailcloud_core::taildrive::{
     validate_item_name, TaildriveClient, TaildriveConfig, TaildriveError, WebDavEntry,
@@ -1571,6 +1572,7 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         None => app.path().app_data_dir()?,
     };
     let db_path = data_dir.join("tailcloud.sqlite3");
+    prepare_private_data_dir(&data_dir)?;
     let store = Arc::new(Mutex::new(Store::open(&db_path)?));
     let tailscale: Arc<dyn TailscaleAdapter> = Arc::new(CliTailscale::new());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);

@@ -774,6 +774,33 @@ fn host_service_gate_allows_member_and_rejects_guest_tagged_and_unknown_callers(
         403
     );
 
+    // Client-supplied identity/forwarding headers never grant identity; only
+    // the TCP source address goes to whois.
+    let spoofed = http_agent()
+        .get(&policy_url)
+        .header("X-Forwarded-For", "100.64.0.1")
+        .header("X-Real-IP", "100.64.0.1")
+        .header("Forwarded", "for=100.64.0.1")
+        .header("Tailscale-User-Login", "alice@example.com")
+        .call()
+        .unwrap();
+    assert_eq!(spoofed.status().as_u16(), 403);
+    let whois_calls = fake
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("whois "))
+        .count();
+    fake.set_whois_loopback(Ok(member("alice@example.com", "1")));
+    assert_eq!(http_get(&policy_url).0, 200);
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|call| call.starts_with("whois "))
+            .count(),
+        whois_calls + 1
+    );
+    assert!(!fake.calls().iter().any(|call| call.contains("100.64.0.1:")));
+
     // Status failure while a member tries fails closed too.
     fake.set_whois_loopback(Ok(member("alice@example.com", "1")));
     fake.set_status(Err(TailscaleError::NotRunning));
@@ -1834,6 +1861,67 @@ fn client_link_request_ownership_isolation_and_host_status_changes_reflect_in_li
 // ---- port busy seam ---------------------------------------------------------------------------
 
 #[test]
+fn link_server_refuses_non_loopback_and_host_service_binds_only_configured_address() {
+    let (_dir, store) = temp_store();
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000));
+    let refused = match start_link_server(LinkServerConfig {
+        bind_addr: "0.0.0.0:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: Arc::new(SystemDiskSpace),
+        notifier: Arc::new(NoopNotifier),
+    }) {
+        Ok(server) => {
+            server.shutdown();
+            panic!("link server must refuse non-loopback bind");
+        }
+        Err(err) => err,
+    };
+    assert!(matches!(
+        refused,
+        tailcloud_core::links::LinkServerStartError::NonLoopback(addr)
+            if addr.ip().is_unspecified()
+    ));
+
+    let fake = FakeTailscale::new(Ok(base_status()));
+    let wildcard_host = start_host_service(HostServiceConfig {
+        bind_addrs: vec!["0.0.0.0:0".parse().unwrap()],
+        hello: HelloPayload::for_host("host1", "n-host", "host1.tail123.ts.net"),
+        tailscale: Arc::new(fake.clone()),
+        store: store.clone(),
+        clock: clock.clone(),
+        link_port: None,
+        notifier: Arc::new(NoopNotifier),
+    });
+    assert!(matches!(
+        wildcard_host,
+        Err(HostServiceStartError::Bind { addr, .. }) if addr.ip().is_unspecified()
+    ));
+
+    let service = start_host_service(HostServiceConfig {
+        bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        hello: HelloPayload::for_host("host1", "n-host", "host1.tail123.ts.net"),
+        tailscale: Arc::new(fake),
+        store,
+        clock,
+        link_port: None,
+        notifier: Arc::new(NoopNotifier),
+    })
+    .unwrap();
+    let addrs = service.local_addrs().to_vec();
+    assert_eq!(addrs.len(), 1);
+    assert!(addrs[0].ip().is_loopback());
+    assert_ne!(addrs[0].port(), 0);
+    // Make a request first so the server task is subscribed to shutdown
+    // before we stop it (avoids a shutdown-before-start race).
+    assert_eq!(
+        http_get(&format!("http://{}{}", addrs[0], HELLO_PATH)).0,
+        200
+    );
+    service.shutdown();
+}
+
+#[test]
 fn host_service_start_reports_port_in_use_and_recovers() {
     let holder = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = holder.local_addr().unwrap();
@@ -2475,7 +2563,8 @@ fn mobile_listener_accepts_host_announcer_tracks_online_offline_and_rate_limits(
 #[test]
 fn mobile_listener_persists_node_pins_across_restarts_and_confirm_reject() {
     let dir = tempfile::tempdir().unwrap();
-    let pin_path = dir.path().join("mobile-host-pins.json");
+    let pin_dir = dir.path().join("data");
+    let pin_path = pin_dir.join("mobile-host-pins.json");
     let clock = Arc::new(FixedClock::new(20_000));
 
     let start = || {
@@ -2501,6 +2590,14 @@ fn mobile_listener_persists_node_pins_across_restarts_and_confirm_reject() {
     assert_eq!(post(&listener, &first), 200);
     assert_eq!(listener.announced_hosts()[0].pinned_node_id, "n-host-a");
     assert!(pin_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = std::fs::metadata(&pin_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let dir_mode = std::fs::metadata(&pin_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
     listener.shutdown();
 
     let listener = start();

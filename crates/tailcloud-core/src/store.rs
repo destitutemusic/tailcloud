@@ -155,6 +155,20 @@ pub struct Store {
     conn: Connection,
 }
 
+/// Ensures the app data directory exists and is owner-only on Unix (`0700`).
+/// Used by the desktop and mobile shells before opening any data files so an
+/// already-existing directory (for example created by the OS or a previous
+/// version) is tightened as well.
+pub fn prepare_private_data_dir(path: &Path) -> Result<(), StoreError> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Opens (creating if needed) the local store at `path`.
     ///
@@ -166,12 +180,7 @@ impl Store {
             .filter(|parent| !parent.as_os_str().is_empty())
         {
             if !parent.exists() {
-                fs::create_dir_all(parent)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-                }
+                prepare_private_data_dir(parent)?;
             }
         }
 

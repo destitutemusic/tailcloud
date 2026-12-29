@@ -7,7 +7,7 @@ use tailcloud_core::host::{
     AttachError, RemoveError, SHARE_NAME_FALLBACK,
 };
 use tailcloud_core::links::{quit_warning, ActiveLinks, NoActiveLinks};
-use tailcloud_core::store::Store;
+use tailcloud_core::store::{prepare_private_data_dir, Store};
 use tailcloud_core::tailscale::{
     check_readiness, evaluate_readiness, parse_drive_list, parse_status_json, parse_version,
     parse_whois_json, DriveShare, PolicyRequirement, Readiness, TailscaleAdapter,
@@ -655,6 +655,29 @@ fn store_file_is_owner_only() {
         .mode()
         & 0o777;
     assert_eq!(dir_mode, 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_private_data_dir_tightens_existing_directory_and_creates_new_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prepare_private_data_dir(&existing).unwrap();
+    assert_eq!(
+        std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    let fresh = dir.path().join("fresh");
+    prepare_private_data_dir(&fresh).unwrap();
+    assert_eq!(
+        std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
 }
 
 #[test]
