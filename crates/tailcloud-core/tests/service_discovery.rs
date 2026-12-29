@@ -25,8 +25,9 @@ use tailcloud_core::links::{
     SystemDiskSpace,
 };
 use tailcloud_core::service::{
-    start_host_service, HostServiceConfig, HostServiceStartError, MobileListener,
-    MobileListenerConfig, RunningHostService,
+    start_host_service, FileHostPinStore, HostServiceConfig, HostServiceStartError,
+    MemoryHostPinStore, MobileListener, MobileListenerConfig, RunningHostService,
+    DEFAULT_MOBILE_OFFLINE_AFTER_SECS,
 };
 use tailcloud_core::store::{LinkRequestPolicy, SharedFolder, Store};
 use tailcloud_core::tailscale::{
@@ -688,6 +689,8 @@ fn host_service_hello_is_six_field_and_shares_payload_with_mobile_listener() {
     let listener = MobileListener::start(MobileListenerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         clock: clock.clone(),
+        pin_store: Arc::new(MemoryHostPinStore::new()),
+        offline_after_secs: DEFAULT_MOBILE_OFFLINE_AFTER_SECS,
     })
     .unwrap();
     let listener_addr = listener.local_addrs()[0];
@@ -2309,6 +2312,8 @@ fn mobile_listener_pins_node_id_and_keeps_pending_change_for_confirmation() {
     let listener = MobileListener::start(MobileListenerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         clock: clock.clone(),
+        pin_store: Arc::new(MemoryHostPinStore::new()),
+        offline_after_secs: DEFAULT_MOBILE_OFFLINE_AFTER_SECS,
     })
     .unwrap();
     let addr = listener.local_addrs()[0];
@@ -2385,6 +2390,154 @@ fn mobile_listener_pins_node_id_and_keeps_pending_change_for_confirmation() {
     assert_eq!(hosts[0].pinned_node_id, "n-host-new");
     assert_eq!(hosts[0].pending_node_id, None);
 
+    listener.shutdown();
+}
+
+#[test]
+fn mobile_listener_accepts_host_announcer_tracks_online_offline_and_rate_limits() {
+    let clock = Arc::new(FixedClock::new(10_000));
+    let listener = MobileListener::start(MobileListenerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        clock: clock.clone(),
+        pin_store: Arc::new(MemoryHostPinStore::new()),
+        offline_after_secs: DEFAULT_MOBILE_OFFLINE_AFTER_SECS,
+    })
+    .unwrap();
+    let addr = listener.local_addrs()[0];
+    let url = format!("http://{addr}{HELLO_PATH}");
+
+    let mut status = base_status();
+    let mut phone_peer = peer("n-phone", "phone", "127.0.0.1", true, "1");
+    phone_peer.tailscale_ips = vec!["127.0.0.1".to_string()];
+    status.peers.push(phone_peer);
+    let fake = FakeTailscale::new(Ok(status));
+    let host_hello = HelloPayload::for_host("Host A", "n-host-a", "host-a.tail123.ts.net");
+    let announcer = HostAnnouncer::new(
+        Arc::new(fake),
+        host_hello.clone(),
+        AnnouncerConfig {
+            port: addr.port(),
+            timeout: Duration::from_secs(2),
+            interval_secs: 30,
+            concurrency: 2,
+        },
+        clock.clone(),
+    );
+
+    // A real HostAnnouncer POST reaches the real mobile listener.
+    let report = announcer.announce(AnnounceTrigger::Startup);
+    assert_eq!(report.targeted, 1);
+    assert_eq!(report.delivered, 1);
+    assert_eq!(report.failed, 0);
+    let hosts = listener.announced_hosts();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].display_name, "Host A");
+    assert_eq!(hosts[0].pinned_node_id, "n-host-a");
+    assert_eq!(hosts[0].pending_node_id, None);
+    assert_eq!(hosts[0].last_seen, 10_000);
+    assert!(hosts[0].online);
+
+    // Same node id refresh updates last seen and keeps Online.
+    clock.advance(30);
+    let report = announcer.announce(AnnounceTrigger::Cycle);
+    assert_eq!(report.delivered, 1);
+    let hosts = listener.announced_hosts();
+    assert_eq!(hosts[0].last_seen, 10_030);
+    assert!(hosts[0].online);
+
+    // Missing announcement cycles marks the Host Offline while keeping it listed.
+    clock.advance(DEFAULT_MOBILE_OFFLINE_AFTER_SECS + 5);
+    let hosts = listener.announced_hosts();
+    assert_eq!(hosts.len(), 1);
+    assert!(!hosts[0].online);
+    assert_eq!(hosts[0].last_seen, 10_030);
+
+    // A later announcement brings it back Online and updates last seen.
+    let report = announcer.announce(AnnounceTrigger::Startup);
+    assert_eq!(report.delivered, 1);
+    let hosts = listener.announced_hosts();
+    assert!(hosts[0].online);
+    assert_eq!(
+        hosts[0].last_seen,
+        10_030 + DEFAULT_MOBILE_OFFLINE_AFTER_SECS + 5
+    );
+
+    // Repeated probes from one source are rate limited, not unbounded.
+    let payload: Value = serde_json::from_str(&host_hello.to_json().unwrap()).unwrap();
+    let statuses: Vec<u16> = (0..15).map(|_| http_post_json(&url, &payload).0).collect();
+    assert!(statuses.contains(&200));
+    assert!(statuses.contains(&429));
+    assert_eq!(listener.announced_hosts().len(), 1);
+
+    listener.shutdown();
+}
+
+#[test]
+fn mobile_listener_persists_node_pins_across_restarts_and_confirm_reject() {
+    let dir = tempfile::tempdir().unwrap();
+    let pin_path = dir.path().join("mobile-host-pins.json");
+    let clock = Arc::new(FixedClock::new(20_000));
+
+    let start = || {
+        MobileListener::start(MobileListenerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            clock: clock.clone(),
+            pin_store: Arc::new(FileHostPinStore::new(&pin_path)),
+            offline_after_secs: DEFAULT_MOBILE_OFFLINE_AFTER_SECS,
+        })
+        .unwrap()
+    };
+    let post = |listener: &MobileListener, payload: &HelloPayload| {
+        let addr = listener.local_addrs()[0];
+        http_post_json(
+            &format!("http://{addr}{HELLO_PATH}"),
+            &serde_json::from_str(&payload.to_json().unwrap()).unwrap(),
+        )
+        .0
+    };
+
+    let listener = start();
+    let first = HelloPayload::for_host("Host A", "n-host-a", "host-a.tail123.ts.net");
+    assert_eq!(post(&listener, &first), 200);
+    assert_eq!(listener.announced_hosts()[0].pinned_node_id, "n-host-a");
+    assert!(pin_path.exists());
+    listener.shutdown();
+
+    let listener = start();
+    let changed = HelloPayload::for_host("Host A", "n-host-b", "host-a.tail123.ts.net");
+    assert_eq!(post(&listener, &changed), 200);
+    let hosts = listener.announced_hosts();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].pinned_node_id, "n-host-a");
+    assert_eq!(hosts[0].pending_node_id.as_deref(), Some("n-host-b"));
+    assert!(listener.reject_node_change("host-a.tail123.ts.net"));
+    let hosts = listener.announced_hosts();
+    assert_eq!(hosts[0].pinned_node_id, "n-host-a");
+    assert_eq!(hosts[0].pending_node_id, None);
+
+    assert_eq!(post(&listener, &changed), 200);
+    assert_eq!(
+        listener
+            .confirm_node_change("host-a.tail123.ts.net")
+            .as_deref(),
+        Some("n-host-b")
+    );
+    let hosts = listener.announced_hosts();
+    assert_eq!(hosts[0].pinned_node_id, "n-host-b");
+    assert_eq!(hosts[0].pending_node_id, None);
+    listener.shutdown();
+
+    // A new app session loads the confirmed pin from disk.
+    let listener = start();
+    assert_eq!(post(&listener, &changed), 200);
+    let hosts = listener.announced_hosts();
+    assert_eq!(hosts[0].pinned_node_id, "n-host-b");
+    assert_eq!(hosts[0].pending_node_id, None);
+    let newer = HelloPayload::for_host("Host A", "n-host-c", "host-a.tail123.ts.net");
+    assert_eq!(post(&listener, &newer), 200);
+    let hosts = listener.announced_hosts();
+    assert_eq!(hosts[0].pinned_node_id, "n-host-b");
+    assert_eq!(hosts[0].pending_node_id.as_deref(), Some("n-host-c"));
     listener.shutdown();
 }
 

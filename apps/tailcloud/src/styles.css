@@ -1224,3 +1224,41 @@ input {
 .field .error-line {
   margin-top: 6px;
 }
+
+/* ---- mobile Client shell ---- */
+.mobile-shell {
+  display: block;
+  min-height: 100vh;
+  background: var(--color-paper);
+}
+.mobile-shell .main {
+  margin-left: 0;
+  width: 100%;
+  min-height: 100vh;
+}
+.mobile-header {
+  padding: calc(12px + env(safe-area-inset-top)) 16px 12px;
+  min-height: 0;
+}
+.mobile-content {
+  padding: 16px 16px calc(24px + env(safe-area-inset-bottom));
+  overflow-x: auto;
+}
+.mobile-content .file-table {
+  min-width: 560px;
+}
+.client-shared-banner {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+@media (max-width: 720px) {
+  .dialog {
+    width: calc(100vw - 24px);
+    max-height: calc(100vh - 24px);
+    overflow-y: auto;
+  }
+  .mobile-content .card-actions {
+    flex-wrap: wrap;
+  }
+}

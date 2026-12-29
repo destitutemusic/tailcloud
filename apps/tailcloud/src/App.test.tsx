@@ -65,6 +65,7 @@ const defaultHandlers: Record<string, Handler> = {
   ensure_host_service: () => ({ state: "stopped" }),
   list_share_links: () => [],
   client_list_link_requests: () => [],
+  mobile_take_shared_files: () => [],
   get_link_request_policy: (args) => ({
     sharedFolderId: String(args?.sharedFolderId ?? "documents"),
     requestsEnabled: false,
@@ -3571,5 +3572,257 @@ describe("Client Link Requests (#27)", () => {
       kind: "download",
       expiryDays: 7,
     });
+  });
+});
+
+describe("Mobile Client shell (#28)", () => {
+  const mobileHost = (overrides: Partial<HostInfo> = {}) =>
+    hostInfo({
+      nodeId: "n-host-a",
+      displayName: "Host A",
+      magicDnsName: "host-a.tail123.ts.net",
+      online: true,
+      ...overrides,
+    });
+
+  function mobileBootstrap(overrides: Partial<Bootstrap> = {}): Bootstrap {
+    return bootstrap({
+      platform: "mobile",
+      startScreen: "devices",
+      tailscaleAvailable: true,
+      tailscaleState: "connected",
+      settings: { launchAtLogin: false, alertsEnabled: false },
+      ...overrides,
+    });
+  }
+
+  it("shows the mobile Hosts list, empty state, offline state, node-id prompt and no Host controls", async () => {
+    const user = userEvent.setup();
+    let hostsNow: HostInfo[] = [];
+    const confirmCalls: Array<Record<string, unknown>> = [];
+    const rejectCalls: Array<Record<string, unknown>> = [];
+    mockInvoke({
+      bootstrap: () => mobileBootstrap({ hosts: [] }),
+      discover_hosts: () => hostsNow,
+      confirm_host_node_change: (args) => {
+        confirmCalls.push((args ?? {}) as Record<string, unknown>);
+        hostsNow = hostsNow.map((host) => ({
+          ...host,
+          nodeId: host.pendingNodeId ?? host.nodeId,
+          pendingNodeId: null,
+        }));
+        return hostsNow;
+      },
+      reject_host_node_change: (args) => {
+        rejectCalls.push((args ?? {}) as Record<string, unknown>);
+        hostsNow = hostsNow.map((host) => ({ ...host, pendingNodeId: null }));
+        return hostsNow;
+      },
+    });
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Hosts" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("No hosts found")).toBeInTheDocument();
+    expect(
+      screen.getByText(/check\s+that Tailscale ACLs or a firewall/),
+    ).toBeInTheDocument();
+    // Host-only surfaces are absent on mobile.
+    expect(screen.queryByText("Shared folders")).not.toBeInTheDocument();
+    expect(screen.queryByText("Attach a folder")).not.toBeInTheDocument();
+    expect(screen.queryByText("Settings")).not.toBeInTheDocument();
+
+    hostsNow = [
+      mobileHost(),
+      mobileHost({
+        nodeId: "n-host-b",
+        displayName: "Host B",
+        magicDnsName: "host-b.tail123.ts.net",
+        online: false,
+        lastSeen: Math.floor(Date.now() / 1000) - 120,
+      }),
+    ];
+    await user.click(
+      screen.getAllByRole("button", { name: "Refresh" })[0],
+    );
+    const onlineRow = await screen.findByRole("listitem", {
+      name: "Host A",
+    });
+    expect(within(onlineRow).getByText("Online")).toBeInTheDocument();
+    expect(within(onlineRow).getByRole("button", { name: "Open" })).toBeEnabled();
+    const offlineRow = screen.getByRole("listitem", { name: "Host B" });
+    expect(within(offlineRow).getByText("Offline")).toBeInTheDocument();
+    expect(within(offlineRow).getByText(/last seen/)).toBeInTheDocument();
+    expect(within(offlineRow).getByRole("button", { name: "Open" })).toBeDisabled();
+
+    // A changed node id pauses the host behind a confirmation dialog.
+    hostsNow = [
+      mobileHost({ pendingNodeId: "n-host-new" }),
+      ...hostsNow.slice(1),
+    ];
+    await user.click(
+      screen.getAllByRole("button", { name: "Refresh" })[0],
+    );
+    let dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: "Host identity changed" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Don't connect" }),
+    ).toHaveFocus();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Trust this Host" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(confirmCalls).toEqual([{ host: "host-a.tail123.ts.net" }]);
+    expect(
+      within(screen.getByRole("listitem", { name: "Host A" })).getByRole(
+        "button",
+        { name: "Open" },
+      ),
+    ).toBeEnabled();
+
+    hostsNow = [
+      mobileHost({ nodeId: "n-host-new", pendingNodeId: "n-host-newer" }),
+      ...hostsNow.slice(1),
+    ];
+    await user.click(
+      screen.getAllByRole("button", { name: "Refresh" })[0],
+    );
+    dialog = await screen.findByRole("dialog");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Don't connect" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(rejectCalls).toEqual([{ host: "host-a.tail123.ts.net" }]);
+  });
+
+  it("uploads files shared into the app from the mobile OS share sheet", async () => {
+    const user = userEvent.setup();
+    let takeCalls = 0;
+    const uploadCalls: Array<Record<string, unknown>> = [];
+    mockInvoke({
+      bootstrap: () =>
+        mobileBootstrap({
+          hosts: [mobileHost()],
+        }),
+      discover_hosts: () => [mobileHost()],
+      client_list_shares: () => ["my folder (1)"],
+      client_list_folder: () => [fileEntry({ name: "notes.md" })],
+      mobile_take_shared_files: () => {
+        takeCalls += 1;
+        return takeCalls === 1 ? ["/cache/shared-uploads/a.txt"] : [];
+      },
+      client_upload_file: (args) => {
+        uploadCalls.push((args ?? {}) as Record<string, unknown>);
+      },
+    });
+    render(<App />);
+    const hostRow = await screen.findByRole("listitem", { name: "Host A" });
+    await user.click(within(hostRow).getByRole("button", { name: "Open" }));
+    await user.click(await screen.findByRole("button", { name: "Open" }));
+    await screen.findByText("notes.md");
+
+    expect(
+      await screen.findByText(/1 file shared to TailCloud\./),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Upload shared files" }),
+    );
+    await waitFor(() =>
+      expect(uploadCalls).toEqual([
+        {
+          host: "host-a.tail123.ts.net",
+          share: "my folder (1)",
+          path: [],
+          localPath: "/cache/shared-uploads/a.txt",
+        },
+      ]),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/shared to TailCloud\./),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("reuses Client file actions and Link Requests/My requests on mobile", async () => {
+    const user = userEvent.setup();
+    const submitCalls: Array<Record<string, unknown>> = [];
+    let requests: LinkRequestItem[] = [];
+    const granted = linkRequestItem({ id: "req-mobile" });
+    mockInvoke({
+      bootstrap: () =>
+        mobileBootstrap({
+          hosts: [mobileHost()],
+        }),
+      discover_hosts: () => [mobileHost()],
+      client_list_shares: () => ["my folder (1)"],
+      client_list_folder: () => [
+        fileEntry({ name: "notes.md" }),
+        fileEntry({ name: "Inbox", isDir: true, size: null }),
+      ],
+      client_download_file: () => undefined,
+      client_create_folder: () => undefined,
+      client_list_link_requests: () => requests,
+      client_get_link_request_policy: () =>
+        linkRequestPolicy({
+          allowedKinds: ["download"],
+          maxExpiryDays: 7,
+          passwordRequired: false,
+        }),
+      client_submit_link_request: (args) => {
+        submitCalls.push((args ?? {}) as Record<string, unknown>);
+        requests = [granted];
+        return { granted: true, request: granted, reason: null, message: null };
+      },
+      copy_text: () => undefined,
+    });
+    render(<App />);
+    const hostRow = await screen.findByRole("listitem", { name: "Host A" });
+    await user.click(within(hostRow).getByRole("button", { name: "Open" }));
+    await user.click(await screen.findByRole("button", { name: "Open" }));
+    await screen.findByText("notes.md");
+
+    // Normal Client file actions remain available on mobile.
+    const row = screen.getByText("notes.md").closest("tr") as HTMLElement;
+    expect(within(row).getByRole("button", { name: "Share" })).toBeEnabled();
+    await user.click(
+      screen.getByRole("button", { name: "Actions for notes.md" }),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: "Download / Open" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Rename" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeInTheDocument();
+
+    await user.click(within(row).getByRole("button", { name: "Share" }));
+    const dialog = await screen.findByRole("dialog");
+    const download = await within(dialog).findByRole("radio", {
+      name: "Download Link",
+    });
+    expect(download).toBeChecked();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Send request" }),
+    );
+    expect(
+      await within(dialog).findByRole("heading", { name: "Share Link created" }),
+    ).toBeInTheDocument();
+    expect(submitCalls[0]).toMatchObject({
+      host: "host-a.tail123.ts.net",
+      sharedFolderId: "my folder (1)",
+      target: "notes.md",
+      kind: "download",
+      expiryDays: 7,
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    const myRequests = screen.getByRole("region", { name: "My requests" });
+    expect(await within(myRequests).findByText("notes.md")).toBeInTheDocument();
+    expect(within(myRequests).getByText("Active")).toBeInTheDocument();
   });
 });
