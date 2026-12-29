@@ -116,9 +116,16 @@ mobile discovery in a release. `tsnet` is not built in #28.
 - CI:
   - Android job builds a debug APK on `ubuntu-latest` with JDK 17,
     Android SDK platform 36 / build-tools 36 / NDK 27 and Rust Android
-    targets, and uploads the APK artifact.
+    targets, and is configured to upload it as the
+    `tailcloud-android-debug-apk` artifact. At delivery time the build
+    produced `app-universal-debug.apk`, but the upload step failed because
+    the repository's GitHub Actions artifact storage quota was exhausted
+    (external to the repo); the owner/operator must free storage or wait for
+    quota recalculation and re-run the job before the APK can be installed
+    from the artifact.
   - iOS job builds the simulator app on `macos-latest` with XcodeGen and
-    Rust `aarch64-apple-ios-sim`, without signing.
+    Rust `aarch64-apple-ios-sim`, without signing (passed in CI on
+    `c0cc57b`).
 - These prove the code compiles for both mobile targets with the Host
   compiled out and that the protocol seams behave on loopback. They do not
   prove Tailscale app/VPN behaviour on a physical phone, OS share-sheet
