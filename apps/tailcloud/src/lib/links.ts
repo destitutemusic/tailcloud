@@ -58,16 +58,33 @@ function relativeSpan(seconds: number): string {
   return `${whole} second${whole === 1 ? "" : "s"}`;
 }
 
-export function formatLinkExpiry(
-  link: ShareLink,
-  nowSeconds = Math.floor(Date.now() / 1000),
+function formatExpiryEpoch(
+  expiresAt: number | null,
+  nowSeconds: number,
 ): string {
-  if (link.expiresAt === null) return "Never";
-  const remaining = link.expiresAt - nowSeconds;
+  if (expiresAt === null) return "Never";
+  const remaining = expiresAt - nowSeconds;
   if (remaining <= 0) {
     return `Expired ${relativeSpan(-remaining)} ago`;
   }
   return `Expires in ${relativeSpan(remaining)}`;
+}
+
+export function formatLinkExpiry(
+  link: ShareLink,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): string {
+  return formatExpiryEpoch(link.expiresAt, nowSeconds);
+}
+
+export function formatIsoLinkExpiry(
+  expiresAt: string | null,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): string {
+  if (expiresAt === null) return "Never";
+  const epoch = Math.floor(Date.parse(expiresAt) / 1000);
+  if (Number.isNaN(epoch)) return expiresAt;
+  return formatExpiryEpoch(epoch, nowSeconds);
 }
 
 export function linkTitle(link: ShareLink): string {

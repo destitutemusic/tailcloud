@@ -14,14 +14,19 @@ use tailcloud_core::discovery::{
 };
 use tailcloud_core::hello::{HelloPayload, APP_ID, HELLO_PATH, HELLO_PROTOCOL_VERSION, ROLE_HOST};
 use tailcloud_core::host::{attach_folder, remove_folder};
+use tailcloud_core::link_client::{
+    shared_folder_id_from_taildrive_path, validate_link_request_target, LinkRequestClient,
+    LinkRequestClientConfig, LinkRequestClientError, LinkRequestSubmission,
+};
 use tailcloud_core::links::{
     delete_link, edit_link, link_log, recipient_url, remembered_funnel_hostname,
     remembered_funnel_port, revoke_link, start_link_server, EditLinkRequest, ExpiryUpdate,
-    LinkNotifier, LinkServerConfig, NoopNotifier, PasswordUpdate, SystemDiskSpace,
+    LinkNotifier, LinkServerConfig, NoopNotifier, PasswordUpdate, RunningLinkServer,
+    SystemDiskSpace,
 };
 use tailcloud_core::service::{
     start_host_service, HostServiceConfig, HostServiceStartError, MobileListener,
-    MobileListenerConfig,
+    MobileListenerConfig, RunningHostService,
 };
 use tailcloud_core::store::{LinkRequestPolicy, SharedFolder, Store};
 use tailcloud_core::tailscale::{
@@ -1132,6 +1137,10 @@ fn granted_link_request_is_a_unified_live_link_managed_by_the_host_and_alerts() 
         granted["request"]["shareLink"]["path"],
         format!("/s/{first_token}")
     );
+    assert_eq!(
+        granted["request"]["shareLink"]["url"],
+        format!("https://host1.tail123.ts.net/s/{first_token}")
+    );
     assert_eq!(granted["request"]["requestedBy"], "alice@example.com");
     assert_eq!(granted["request"]["passwordSet"], false);
 
@@ -1293,6 +1302,530 @@ fn granted_link_request_is_a_unified_live_link_managed_by_the_host_and_alerts() 
 
     service.shutdown();
     link_server.shutdown();
+}
+
+struct ClientRequestHarness {
+    _temp: tempfile::TempDir,
+    share_name: String,
+    store: Arc<Mutex<Store>>,
+    fake: FakeTailscale,
+    clock: Arc<FixedClock>,
+    notifier: FakeNotifier,
+    link_port: u16,
+    client: LinkRequestClient,
+    service: RunningHostService,
+    link_server: RunningLinkServer,
+}
+
+impl ClientRequestHarness {
+    fn new(share_name: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(
+            Store::open(&temp.path().join("app.tailcloud").join("store.sqlite3")).unwrap(),
+        ));
+        let folder_path = temp.path().join("Documents");
+        std::fs::create_dir_all(folder_path.join("Inbox")).unwrap();
+        std::fs::write(folder_path.join("report.pdf"), b"%PDF-1.4 report").unwrap();
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .insert_shared_folder(&SharedFolder {
+                    share_name: share_name.to_string(),
+                    name: "Documents".to_string(),
+                    path: folder_path.to_string_lossy().into_owned(),
+                })
+                .unwrap();
+        }
+        let fake = FakeTailscale::new(Ok(status_with_funnel()));
+        fake.set_whois_loopback(Ok(member("alice@example.com", "1")));
+        let clock = Arc::new(FixedClock::new(1_700_000_000));
+        let notifier = FakeNotifier::default();
+        let link_server = start_link_server(LinkServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            store: store.clone(),
+            clock: clock.clone(),
+            disk_space: Arc::new(SystemDiskSpace),
+            notifier: Arc::new(notifier.clone()),
+        })
+        .unwrap();
+        let link_port = link_server.local_addr().port();
+        let service = start_host_service(HostServiceConfig {
+            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            hello: HelloPayload::for_host("host1", "n-host", "host1.tail123.ts.net"),
+            tailscale: Arc::new(fake.clone()),
+            store: store.clone(),
+            clock: clock.clone(),
+            link_port: Some(link_port),
+            notifier: Arc::new(notifier.clone()),
+        })
+        .unwrap();
+        let host_addr = service.local_addrs()[0];
+        let client = LinkRequestClient::new(LinkRequestClientConfig::with_base_url(
+            format!("http://{host_addr}"),
+            Duration::from_secs(5),
+        ));
+        Self {
+            _temp: temp,
+            share_name: share_name.to_string(),
+            store,
+            fake,
+            clock,
+            notifier,
+            link_port,
+            client,
+            service,
+            link_server,
+        }
+    }
+
+    fn set_policy(
+        &self,
+        enabled: bool,
+        kinds: &[&str],
+        max_expiry_days: Option<u32>,
+        password_required: bool,
+    ) {
+        self.store
+            .lock()
+            .unwrap()
+            .set_link_request_policy(&LinkRequestPolicy {
+                shared_folder_id: self.share_name.clone(),
+                requests_enabled: enabled,
+                allowed_kinds: kinds.iter().map(|kind| kind.to_string()).collect(),
+                max_expiry_days,
+                password_required,
+            })
+            .unwrap();
+    }
+
+    fn as_user(&self, login_name: &str, user_id: &str) {
+        self.fake
+            .set_whois_loopback(Ok(member(login_name, user_id)));
+    }
+
+    fn submission(
+        &self,
+        target: &str,
+        kind: &str,
+        expiry_days: Option<u32>,
+        password: Option<&str>,
+    ) -> LinkRequestSubmission {
+        LinkRequestSubmission {
+            shared_folder_id: self.share_name.clone(),
+            target: target.to_string(),
+            kind: kind.to_string(),
+            expiry_days,
+            password: password.map(str::to_string),
+        }
+    }
+
+    fn link_count(&self) -> usize {
+        self.store
+            .lock()
+            .unwrap()
+            .share_links_for(&self.share_name)
+            .unwrap()
+            .len()
+    }
+
+    fn shutdown(self) {
+        self.service.shutdown();
+        self.link_server.shutdown();
+    }
+}
+
+#[test]
+fn shared_folder_id_helper_target_validation_and_client_config_cover_sanitised_forms() {
+    assert_eq!(
+        shared_folder_id_from_taildrive_path("/example.com/host-box/my folder (1)/Q3 report.pdf")
+            .as_deref(),
+        Some("my folder (1)")
+    );
+    assert_eq!(
+        shared_folder_id_from_taildrive_path("/example.com/host-box/my%20folder%20%281%29/Inbox")
+            .as_deref(),
+        Some("my folder (1)")
+    );
+    assert_eq!(
+        shared_folder_id_from_taildrive_path("/example.com/host-box/documents").as_deref(),
+        Some("documents")
+    );
+    assert_eq!(
+        shared_folder_id_from_taildrive_path("/corp.ts.net/host/my_folder_(2)/a/b").as_deref(),
+        Some("my_folder_(2)")
+    );
+    for invalid in [
+        "",
+        "example.com/host/share/a",
+        "/example.com/host",
+        "/example.com//share/a",
+        "/example.com/host/./a",
+        "/example.com/host/../a",
+        "/example.com/host/%2E%2E/a",
+        "/example.com/host/a%2Fb/c",
+        "/example.com/host/%FF/a",
+    ] {
+        assert_eq!(
+            shared_folder_id_from_taildrive_path(invalid),
+            None,
+            "{invalid}"
+        );
+    }
+
+    assert!(validate_link_request_target("report.pdf").is_ok());
+    assert!(validate_link_request_target("Inbox/note.txt").is_ok());
+    for invalid in [
+        "", "/abs", ".", "..", "a/../b", "a//b", "a/", "a\\b", "a\0b",
+    ] {
+        assert!(
+            matches!(
+                validate_link_request_target(invalid),
+                Err(LinkRequestClientError::InvalidRequest(_))
+            ),
+            "{invalid}"
+        );
+    }
+
+    let config =
+        LinkRequestClientConfig::for_host("host1.tail123.ts.net.", Duration::from_secs(3)).unwrap();
+    assert_eq!(config.base_url, "http://host1.tail123.ts.net:47800");
+    assert!(matches!(
+        LinkRequestClientConfig::for_host("", Duration::from_secs(3)),
+        Err(LinkRequestClientError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        LinkRequestClientConfig::for_host("bad/host", Duration::from_secs(3)),
+        Err(LinkRequestClientError::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn client_link_request_round_trip_encodes_share_id_serves_url_and_maps_denials_and_errors() {
+    let h = ClientRequestHarness::new("my folder (1)");
+
+    // Policy read works for a literal share name with spaces/parentheses.
+    let policy = h.client.get_policy("my folder (1)").unwrap();
+    assert_eq!(policy.shared_folder_id, "my folder (1)");
+    assert!(!policy.requests_enabled);
+    assert_eq!(policy.allowed_kinds, vec!["download".to_string()]);
+    assert_eq!(policy.max_expiry_days, Some(7));
+    assert!(!policy.password_required);
+
+    // Requests off denial is a normal 200 refusal with the Host's message.
+    let denied = h
+        .client
+        .submit(&h.submission("report.pdf", "download", Some(7), None))
+        .unwrap();
+    assert!(!denied.granted);
+    assert_eq!(denied.reason.as_deref(), Some("requests_disabled"));
+    assert!(denied.message.is_some());
+    assert!(denied.request.is_none());
+
+    // Unknown ids are 404 and do not create anything.
+    assert!(matches!(
+        h.client.get_policy("unknown share"),
+        Err(LinkRequestClientError::NotFound)
+    ));
+    assert!(matches!(
+        h.client.submit(&LinkRequestSubmission {
+            shared_folder_id: "unknown share".to_string(),
+            target: "report.pdf".to_string(),
+            kind: "download".to_string(),
+            expiry_days: Some(7),
+            password: None,
+        }),
+        Err(LinkRequestClientError::NotFound)
+    ));
+    assert_eq!(h.link_count(), 0);
+
+    // The 47800 whois membership gate rejects a non-member device.
+    h.as_user("guest@example.com", "999");
+    assert!(matches!(
+        h.client.get_policy("my folder (1)"),
+        Err(LinkRequestClientError::Forbidden)
+    ));
+    assert!(matches!(
+        h.client.list_requests(),
+        Err(LinkRequestClientError::Forbidden)
+    ));
+    assert!(matches!(
+        h.client
+            .submit(&h.submission("report.pdf", "download", Some(7), None)),
+        Err(LinkRequestClientError::Forbidden)
+    ));
+    h.as_user("alice@example.com", "1");
+    assert_eq!(h.link_count(), 0);
+
+    // Enable requests: download + drop, max 7 days, password optional.
+    h.set_policy(true, &["download", "drop"], Some(7), false);
+
+    // Allowed Download request returns a usable URL served by the link server.
+    let granted = h
+        .client
+        .submit(&h.submission("report.pdf", "download", Some(7), None))
+        .unwrap();
+    assert!(granted.granted);
+    let download_request = granted.request.expect("granted request");
+    assert_eq!(download_request.shared_folder_id, "my folder (1)");
+    assert_eq!(download_request.target, "report.pdf");
+    assert_eq!(download_request.kind, "download");
+    assert_eq!(download_request.status, "active");
+    assert_eq!(download_request.requested_by, "alice@example.com");
+    assert!(!download_request.password_set);
+    assert_eq!(
+        download_request.share_link.path,
+        format!("/s/{}", download_request.share_link.token)
+    );
+    let expected_url = format!(
+        "https://host1.tail123.ts.net/s/{}",
+        download_request.share_link.token
+    );
+    assert_eq!(download_request.share_link.url, expected_url);
+    let (status, page) = http_get(&format!(
+        "http://127.0.0.1:{}/s/{}",
+        h.link_port, download_request.share_link.token
+    ));
+    assert_eq!(status, 200);
+    assert!(page.contains("report.pdf"));
+
+    // Drop request on a folder returns a URL serving the upload page.
+    let drop_grant = h
+        .client
+        .submit(&h.submission("Inbox", "drop", Some(7), None))
+        .unwrap();
+    assert!(drop_grant.granted);
+    let drop_request = drop_grant.request.expect("drop request");
+    assert_eq!(drop_request.kind, "drop");
+    assert_eq!(drop_request.target, "Inbox");
+    assert!(drop_request
+        .share_link
+        .url
+        .starts_with("https://host1.tail123.ts.net/s/"));
+    let (status, upload_page) = http_get(&format!(
+        "http://127.0.0.1:{}/s/{}",
+        h.link_port, drop_request.share_link.token
+    ));
+    assert_eq!(status, 200);
+    assert!(upload_page.contains("Upload files to Inbox"));
+
+    // Denials: kind not allowed.
+    let before_denials = h.link_count();
+    h.set_policy(true, &["download"], Some(7), false);
+    let kind_denied = h
+        .client
+        .submit(&h.submission("Inbox", "drop", Some(7), None))
+        .unwrap();
+    assert!(!kind_denied.granted);
+    assert_eq!(kind_denied.reason.as_deref(), Some("kind_not_allowed"));
+    assert!(kind_denied.message.is_some());
+    assert_eq!(h.link_count(), before_denials);
+
+    // Denials: expiry above max (including Never when max is set).
+    let expiry_denied = h
+        .client
+        .submit(&h.submission("report.pdf", "download", Some(30), None))
+        .unwrap();
+    assert!(!expiry_denied.granted);
+    assert_eq!(expiry_denied.reason.as_deref(), Some("expiry_exceeds_max"));
+    let never_denied = h
+        .client
+        .submit(&h.submission("report.pdf", "download", None, None))
+        .unwrap();
+    assert!(!never_denied.granted);
+    assert_eq!(never_denied.reason.as_deref(), Some("expiry_exceeds_max"));
+    assert_eq!(h.link_count(), before_denials);
+
+    // Denials: password required, then a submitted password is Argon2id-hashed
+    // and enforced by the link server.
+    h.set_policy(true, &["download"], Some(7), true);
+    let password_denied = h
+        .client
+        .submit(&h.submission("report.pdf", "download", Some(7), None))
+        .unwrap();
+    assert!(!password_denied.granted);
+    assert_eq!(password_denied.reason.as_deref(), Some("password_required"));
+    assert_eq!(h.link_count(), before_denials);
+
+    let alerts_before = h.notifier.alerts().len();
+    let protected = h
+        .client
+        .submit(&h.submission("report.pdf", "download", Some(7), Some("client-pass")))
+        .unwrap();
+    assert!(protected.granted);
+    let protected_request = protected.request.expect("protected request");
+    assert!(protected_request.password_set);
+    {
+        let guard = h.store.lock().unwrap();
+        let link = guard
+            .share_link_by_id(&protected_request.id)
+            .unwrap()
+            .unwrap();
+        let hash = link.password_hash.clone().unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(!hash.contains("client-pass"));
+        assert_eq!(link.requested_by.as_deref(), Some("alice@example.com"));
+        let events = link_log(&guard, &protected_request.id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "created");
+        assert_eq!(events[0].login_name.as_deref(), Some("alice@example.com"));
+        assert_eq!(events[0].name.as_deref(), Some("report.pdf"));
+    }
+    assert!(h.notifier.alerts().len() > alerts_before);
+    let (status, prompt) = http_get(&format!(
+        "http://127.0.0.1:{}/s/{}",
+        h.link_port, protected_request.share_link.token
+    ));
+    assert_eq!(status, 200);
+    assert!(prompt.contains("Enter the password"));
+
+    // Removed Shared Folder ids are 404 and never default/grant.
+    let removed_before = h.link_count();
+    h.store
+        .lock()
+        .unwrap()
+        .remove_shared_folder("my folder (1)")
+        .unwrap();
+    assert!(matches!(
+        h.client.get_policy("my folder (1)"),
+        Err(LinkRequestClientError::NotFound)
+    ));
+    assert!(matches!(
+        h.client
+            .submit(&h.submission("report.pdf", "download", Some(1), None)),
+        Err(LinkRequestClientError::NotFound)
+    ));
+    assert_eq!(h.link_count(), removed_before);
+
+    // Unreachable service maps to HostOffline with the configured timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = listener.local_addr().unwrap();
+    drop(listener);
+    let offline = LinkRequestClient::new(LinkRequestClientConfig::with_base_url(
+        format!("http://{closed_addr}"),
+        Duration::from_millis(500),
+    ));
+    assert!(matches!(
+        offline.get_policy("my folder (1)"),
+        Err(LinkRequestClientError::HostOffline(_))
+    ));
+    h.shutdown();
+}
+
+#[test]
+fn client_link_request_ownership_isolation_and_host_status_changes_reflect_in_lists() {
+    let h = ClientRequestHarness::new("my folder (1)");
+    h.set_policy(true, &["download", "drop"], Some(7), false);
+
+    let alice_download = h
+        .client
+        .submit(&h.submission("report.pdf", "download", Some(1), None))
+        .unwrap()
+        .request
+        .expect("alice download");
+    let alice_drop = h
+        .client
+        .submit(&h.submission("Inbox", "drop", Some(7), None))
+        .unwrap()
+        .request
+        .expect("alice drop");
+    let alice_list = h.client.list_requests().unwrap();
+    assert_eq!(alice_list.len(), 2);
+    assert!(alice_list
+        .iter()
+        .all(|request| request.requested_by == "alice@example.com"));
+    assert!(alice_list
+        .iter()
+        .any(|request| request.id == alice_download.id));
+    assert!(alice_list.iter().any(|request| request.id == alice_drop.id));
+    assert!(alice_list
+        .iter()
+        .all(|request| !request.share_link.url.is_empty()));
+    assert_eq!(alice_list[0].shared_folder_id, "my folder (1)");
+
+    // Bob has a distinct whois LoginName and sees only his own requests.
+    h.as_user("bob@example.com", "2");
+    assert!(h.client.list_requests().unwrap().is_empty());
+    let bob_request = h
+        .client
+        .submit(&h.submission("report.pdf", "download", Some(7), None))
+        .unwrap()
+        .request
+        .expect("bob request");
+    assert_eq!(bob_request.requested_by, "bob@example.com");
+    assert_ne!(bob_request.id, alice_download.id);
+    assert_ne!(bob_request.id, alice_drop.id);
+    let bob_list = h.client.list_requests().unwrap();
+    assert_eq!(bob_list.len(), 1);
+    assert_eq!(bob_list[0].id, bob_request.id);
+    assert!(!bob_list
+        .iter()
+        .any(|request| request.id == alice_download.id));
+
+    h.as_user("alice@example.com", "1");
+    let alice_list = h.client.list_requests().unwrap();
+    assert_eq!(alice_list.len(), 2);
+    assert!(!alice_list
+        .iter()
+        .any(|request| request.id == bob_request.id));
+
+    // Host revoke shows as revoked while retaining the request entry.
+    revoke_link(
+        &h.fake,
+        &h.store.lock().unwrap(),
+        h.clock.as_ref(),
+        h.link_port,
+        &alice_download.id,
+    )
+    .unwrap();
+    let after_revoke = h.client.list_requests().unwrap();
+    let revoked = after_revoke
+        .iter()
+        .find(|request| request.id == alice_download.id)
+        .expect("revoked request still listed");
+    assert_eq!(revoked.status, "revoked");
+    assert_eq!(revoked.share_link.status, "revoked");
+
+    // Injected-clock expiry transitions the other request to expired.
+    h.clock.advance(8 * 86_400);
+    let after_expiry = h.client.list_requests().unwrap();
+    let expired = after_expiry
+        .iter()
+        .find(|request| request.id == alice_drop.id)
+        .expect("expired request listed");
+    assert_eq!(expired.status, "expired");
+    let revoked_after_expiry = after_expiry
+        .iter()
+        .find(|request| request.id == alice_download.id)
+        .expect("revoked stays listed");
+    assert_eq!(revoked_after_expiry.status, "revoked");
+
+    // Host permanent delete removes the request from that Client's list.
+    delete_link(
+        &h.fake,
+        &h.store.lock().unwrap(),
+        h.clock.as_ref(),
+        h.link_port,
+        &bob_request.id,
+    )
+    .unwrap();
+    h.as_user("bob@example.com", "2");
+    assert!(h.client.list_requests().unwrap().is_empty());
+
+    h.as_user("alice@example.com", "1");
+    delete_link(
+        &h.fake,
+        &h.store.lock().unwrap(),
+        h.clock.as_ref(),
+        h.link_port,
+        &alice_drop.id,
+    )
+    .unwrap();
+    let after_delete = h.client.list_requests().unwrap();
+    assert_eq!(after_delete.len(), 1);
+    assert_eq!(after_delete[0].id, alice_download.id);
+    assert_eq!(after_delete[0].status, "revoked");
+
+    h.shutdown();
 }
 
 // ---- port busy seam ---------------------------------------------------------------------------

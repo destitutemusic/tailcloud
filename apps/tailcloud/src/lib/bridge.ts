@@ -57,6 +57,39 @@ export interface LinkRequestPolicy {
 
 export type LinkPasswordAction = "keep" | "set" | "remove";
 
+export interface LinkRequestShareLink {
+  token: string;
+  path: string;
+  kind: string;
+  sharedFolderId: string;
+  target: string;
+  expiryDays: number | null;
+  status: LinkStatus;
+  expiresAt: string | null;
+  url: string;
+}
+
+export interface LinkRequestItem {
+  id: string;
+  sharedFolderId: string;
+  target: string;
+  kind: "download" | "drop" | string;
+  expiryDays: number | null;
+  passwordSet: boolean;
+  status: LinkStatus;
+  createdAt: string;
+  expiresAt: string | null;
+  requestedBy: string;
+  shareLink: LinkRequestShareLink;
+}
+
+export interface LinkRequestResult {
+  granted: boolean;
+  request: LinkRequestItem | null;
+  reason: string | null;
+  message: string | null;
+}
+
 export type FunnelState = "ready" | "approval_required" | "ports_taken";
 
 export interface FunnelStatus {
@@ -161,6 +194,29 @@ export const api = {
     invoke<string[]>("client_list_shares", { host }),
   clientListFolder: (host: string, share: string, path: string[]) =>
     invoke<FileEntry[]>("client_list_folder", { host, share, path }),
+  clientGetLinkRequestPolicy: (host: string, sharedFolderId: string) =>
+    invoke<LinkRequestPolicy>("client_get_link_request_policy", {
+      host,
+      sharedFolderId,
+    }),
+  clientSubmitLinkRequest: (
+    host: string,
+    sharedFolderId: string,
+    target: string,
+    kind: string,
+    expiryDays: number | null,
+    password: string | null,
+  ) =>
+    invoke<LinkRequestResult>("client_submit_link_request", {
+      host,
+      sharedFolderId,
+      target,
+      kind,
+      expiryDays,
+      password,
+    }),
+  clientListLinkRequests: (host: string) =>
+    invoke<LinkRequestItem[]>("client_list_link_requests", { host }),
   clientDownloadFile: (
     host: string,
     share: string,

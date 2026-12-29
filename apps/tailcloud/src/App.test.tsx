@@ -9,6 +9,8 @@ import type {
   FileEntry,
   FunnelStatus,
   HostInfo,
+  LinkRequestItem,
+  LinkRequestPolicy,
   Readiness,
   ShareLink,
   SharedFolder,
@@ -62,6 +64,7 @@ const defaultHandlers: Record<string, Handler> = {
   discover_hosts: () => [],
   ensure_host_service: () => ({ state: "stopped" }),
   list_share_links: () => [],
+  client_list_link_requests: () => [],
   get_link_request_policy: (args) => ({
     sharedFolderId: String(args?.sharedFolderId ?? "documents"),
     requestsEnabled: false,
@@ -126,6 +129,65 @@ function shareLink(overrides: Partial<ShareLink> = {}): ShareLink {
     lastActivityAt: now,
     ...overrides,
   };
+}
+
+function linkRequestPolicy(
+  overrides: Partial<LinkRequestPolicy> = {},
+): LinkRequestPolicy {
+  return {
+    sharedFolderId: "my folder (1)",
+    requestsEnabled: true,
+    allowedKinds: ["download", "drop"],
+    maxExpiryDays: 7,
+    passwordRequired: false,
+    ...overrides,
+  };
+}
+
+function linkRequestItem(
+  overrides: Partial<LinkRequestItem> = {},
+): LinkRequestItem {
+  const now = Math.floor(Date.now() / 1000);
+  const expires = new Date((now + 7 * 86_400 + 30) * 1000)
+    .toISOString()
+    .replace(/\.\d{3}Z$/, "Z");
+  const base = {
+    id: "req-1",
+    sharedFolderId: "my folder (1)",
+    target: "notes.md",
+    kind: "download",
+    expiryDays: 7 as number | null,
+    passwordSet: false,
+    status: "active" as const,
+    createdAt: "2026-12-29T05:00:00Z",
+    expiresAt: expires,
+    requestedBy: "alice@example.com",
+    shareLink: {
+      token: "request-token-1",
+      path: "/s/request-token-1",
+      kind: "download",
+      sharedFolderId: "my folder (1)",
+      target: "notes.md",
+      expiryDays: 7 as number | null,
+      status: "active" as const,
+      expiresAt: expires,
+      url: "https://host.example.ts.net/s/request-token-1",
+    },
+  };
+  const merged = { ...base, ...overrides };
+  if (overrides.shareLink) {
+    merged.shareLink = { ...base.shareLink, ...overrides.shareLink };
+  } else {
+    merged.shareLink = {
+      ...base.shareLink,
+      kind: merged.kind,
+      target: merged.target,
+      expiryDays: merged.expiryDays,
+      status: merged.status,
+      expiresAt: merged.expiresAt,
+    };
+  }
+  return merged;
 }
 
 function funnelReady(overrides: Partial<FunnelStatus> = {}): FunnelStatus {
@@ -1762,8 +1824,11 @@ describe("Download Links: Share sheet, Links tab and Funnel step (#23)", () => {
       within(choice).getByRole("button", { name: "Drop Link" }),
     ).toBeDisabled();
     expect(
-      within(choice).getByText(/Request a link is available to Clients/),
+      within(choice).getByText(
+        "Request a link is available to Clients in TailCloud when the Host Owner enables Link Requests for a Shared Folder.",
+      ),
     ).toBeInTheDocument();
+    expect(within(choice).queryByText(/Later · #27/)).not.toBeInTheDocument();
 
     await user.click(
       within(choice).getByRole("button", { name: "Download Link" }),
@@ -2876,5 +2941,635 @@ describe("Drop Links and uploads Host surface (#25)", () => {
     expect(within(table).getByText("Untrusted uploads")).toBeInTheDocument();
     expect(within(table).getByText("Password protected")).toBeInTheDocument();
     expect(within(table).queryByText("Download")).not.toBeInTheDocument();
+  });
+});
+
+describe("Client Link Requests (#27)", () => {
+  const peerHost = () =>
+    hostInfo({
+      nodeId: "n-peer",
+      displayName: "Peer Host",
+      magicDnsName: "peer-host.example.ts.net",
+      online: true,
+    });
+
+  const entries = () => [
+    fileEntry({ name: "notes.md" }),
+    fileEntry({
+      name: "Inbox",
+      isDir: true,
+      size: null,
+      modified: "28 Dec, 09:14",
+    }),
+  ];
+
+  async function openClientShare(
+    user: ReturnType<typeof userEvent.setup>,
+    handlers: Record<string, Handler>,
+    share = "my folder (1)",
+  ) {
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [],
+          tailscaleAvailable: true,
+          hosts: [peerHost()],
+        }),
+      discover_hosts: () => [peerHost()],
+      client_list_shares: () => [share],
+      client_list_folder: () => entries(),
+      ...handlers,
+    });
+    const view = render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: /Devices/ }),
+    );
+    const hostRow = await screen.findByRole("listitem", { name: "Peer Host" });
+    await user.click(within(hostRow).getByRole("button", { name: "Open" }));
+    await user.click(await screen.findByRole("button", { name: "Open" }));
+    await screen.findByText("notes.md");
+    return view;
+  }
+
+  async function openRequestDialog(
+    user: ReturnType<typeof userEvent.setup>,
+    entryName: string,
+  ) {
+    const row = screen.getByText(entryName).closest("tr") as HTMLElement;
+    await user.click(within(row).getByRole("button", { name: "Share" }));
+    return screen.findByRole("dialog");
+  }
+
+  it("offers only policy-allowed options, requires a password and grants a copyable link", async () => {
+    const user = userEvent.setup();
+    const submitDeferred = deferred<{
+      granted: boolean;
+      request: LinkRequestItem | null;
+      reason: string | null;
+      message: string | null;
+    }>();
+    const submitCalls: Array<Record<string, unknown>> = [];
+    const policyCalls: Array<Record<string, unknown>> = [];
+    let requests: LinkRequestItem[] = [];
+    const grantedRequest = linkRequestItem({
+      id: "req-granted",
+      target: "notes.md",
+      kind: "download",
+      status: "active",
+      shareLink: {
+        token: "granted-token",
+        path: "/s/granted-token",
+        kind: "download",
+        sharedFolderId: "my folder (1)",
+        target: "notes.md",
+        expiryDays: 7,
+        status: "active",
+        expiresAt: new Date(Date.now() + 7 * 86_400 * 1000)
+          .toISOString()
+          .replace(/\.\d{3}Z$/, "Z"),
+        url: "https://host.example.ts.net/s/granted-token",
+      },
+    });
+    await openClientShare(user, {
+      client_get_link_request_policy: (args) => {
+        policyCalls.push((args ?? {}) as Record<string, unknown>);
+        return linkRequestPolicy({
+          allowedKinds: ["download"],
+          maxExpiryDays: 7,
+          passwordRequired: true,
+        });
+      },
+      client_submit_link_request: (args) => {
+        submitCalls.push((args ?? {}) as Record<string, unknown>);
+        return submitDeferred.promise;
+      },
+      client_list_link_requests: () => requests,
+      copy_text: () => undefined,
+    });
+
+    const dialog = await openRequestDialog(user, "notes.md");
+    expect(
+      within(dialog).getByRole("heading", { name: "Request a link" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText("Target: notes.md · My folder (1)"),
+    ).toBeInTheDocument();
+    expect(policyCalls.at(-1)).toEqual({
+      host: "peer-host.example.ts.net",
+      sharedFolderId: "my folder (1)",
+    });
+
+    const download = await within(dialog).findByRole("radio", {
+      name: "Download Link",
+    });
+    const drop = within(dialog).getByRole("radio", { name: "Drop Link" });
+    expect(download).toBeEnabled();
+    expect(download).toBeChecked();
+    expect(drop).toBeDisabled();
+    expect(
+      within(dialog).getByText(
+        "Drop Links aren't allowed for this Shared Folder.",
+      ),
+    ).toBeInTheDocument();
+
+    const oneDay = within(dialog).getByRole("radio", { name: "1 day" });
+    const sevenDays = within(dialog).getByRole("radio", { name: "7 days" });
+    const thirtyDays = within(dialog).getByRole("radio", { name: "30 days" });
+    const never = within(dialog).getByRole("radio", { name: "Never" });
+    expect(oneDay).toBeEnabled();
+    expect(sevenDays).toBeChecked();
+    expect(thirtyDays).toBeDisabled();
+    expect(never).toBeDisabled();
+    expect(
+      within(dialog).getByText(
+        "This Shared Folder allows expiry up to 7 days.",
+      ),
+    ).toBeInTheDocument();
+
+    expect(within(dialog).getByLabelText("Password")).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "This Shared Folder requires a password for Link Requests.",
+      ),
+    ).toBeInTheDocument();
+    const send = within(dialog).getByRole("button", { name: "Send request" });
+    expect(send).toBeDisabled();
+    await user.type(within(dialog).getByLabelText("Password"), "letmein");
+    expect(send).toBeEnabled();
+    await user.click(send);
+
+    expect(
+      await within(dialog).findByText("Sending request…"),
+    ).toBeInTheDocument();
+    expect(submitCalls.at(-1)).toEqual({
+      host: "peer-host.example.ts.net",
+      sharedFolderId: "my folder (1)",
+      target: "notes.md",
+      kind: "download",
+      expiryDays: 7,
+      password: "letmein",
+    });
+
+    requests = [grantedRequest];
+    submitDeferred.resolve({
+      granted: true,
+      request: grantedRequest,
+      reason: null,
+      message: null,
+    });
+
+    expect(
+      await within(dialog).findByRole("heading", {
+        name: "Share Link created",
+      }),
+    ).toBeInTheDocument();
+    const urlInput = within(dialog).getByLabelText("Link");
+    expect(urlInput).toHaveValue(grantedRequest.shareLink.url);
+    expect(urlInput).toHaveAttribute("readonly");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Copy link" }),
+    );
+    expect(callsTo("copy_text").at(-1)?.[1]).toEqual({
+      text: grantedRequest.shareLink.url,
+    });
+    expect(
+      await within(dialog).findByText("Copied to clipboard"),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText("This link only works while this Host is online."),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(callsTo("client_list_link_requests").length).toBeGreaterThanOrEqual(2),
+    );
+
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const myRequests = screen.getByRole("region", { name: "My requests" });
+    expect(await within(myRequests).findByText("notes.md")).toBeInTheDocument();
+    expect(within(myRequests).getByText("Active")).toBeInTheDocument();
+  });
+
+  it("disables Drop on a file with a hint, surfaces a Host denial, and allows Drop on a folder", async () => {
+    const user = userEvent.setup();
+    const dropCalls: Array<Record<string, unknown>> = [];
+    let requests: LinkRequestItem[] = [];
+    let denyDrop = true;
+    await openClientShare(user, {
+      client_get_link_request_policy: () =>
+        linkRequestPolicy({
+          allowedKinds: ["download", "drop"],
+          maxExpiryDays: null,
+          passwordRequired: false,
+        }),
+      client_submit_link_request: (args) => {
+        dropCalls.push((args ?? {}) as Record<string, unknown>);
+        if (denyDrop) {
+          return {
+            granted: false,
+            request: null,
+            reason: "kind_not_allowed",
+            message: "That link kind is not allowed for this Shared Folder.",
+          };
+        }
+        const kind = String(args?.kind);
+        const target = String(args?.target);
+        const item = linkRequestItem({
+          id: `req-${kind}`,
+          target,
+          kind,
+          status: "active",
+          shareLink: {
+            token: `${kind}-token`,
+            path: `/s/${kind}-token`,
+            kind,
+            sharedFolderId: "my folder (1)",
+            target,
+            expiryDays: 7,
+            status: "active",
+            expiresAt: new Date(Date.now() + 7 * 86_400 * 1000)
+              .toISOString()
+              .replace(/\.\d{3}Z$/, "Z"),
+            url: `https://host.example.ts.net/s/${kind}-token`,
+          },
+        });
+        requests = [item];
+        return { granted: true, request: item, reason: null, message: null };
+      },
+      client_list_link_requests: () => requests,
+    });
+
+    let dialog = await openRequestDialog(user, "notes.md");
+    expect(
+      await within(dialog).findByRole("radio", { name: "Drop Link" }),
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByText("Drop Links are only available for folders."),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("radio", { name: "30 days" }),
+    ).toBeEnabled();
+    expect(within(dialog).getByRole("radio", { name: "Never" })).toBeEnabled();
+    expect(within(dialog).getByRole("radio", { name: "7 days" })).toBeChecked();
+    expect(within(dialog).getByLabelText("Password (optional)")).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/allows expiry up to/),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "Send request" }),
+    );
+    expect(
+      await within(dialog).findByText("Request refused"),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "That link kind is not allowed for this Shared Folder.",
+      ),
+    ).toBeInTheDocument();
+    expect(dropCalls.at(-1)).toEqual({
+      host: "peer-host.example.ts.net",
+      sharedFolderId: "my folder (1)",
+      target: "notes.md",
+      kind: "download",
+      expiryDays: 7,
+      password: null,
+    });
+    expect(callsTo("client_list_link_requests")).toHaveLength(1);
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    denyDrop = false;
+    dialog = await openRequestDialog(user, "Inbox");
+    const dropRadio = within(dialog).getByRole("radio", { name: "Drop Link" });
+    expect(dropRadio).toBeEnabled();
+    await user.click(dropRadio);
+    expect(dropRadio).toBeChecked();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Send request" }),
+    );
+    expect(
+      await within(dialog).findByRole("heading", {
+        name: "Share Link created",
+      }),
+    ).toBeInTheDocument();
+    expect(dropCalls.at(-1)).toEqual({
+      host: "peer-host.example.ts.net",
+      sharedFolderId: "my folder (1)",
+      target: "Inbox",
+      kind: "drop",
+      expiryDays: 7,
+      password: null,
+    });
+    expect(
+      within(dialog).getByText(
+        "Untrusted uploads — no antivirus scanning in v1.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows requests-off, not-found, forbidden and offline (Retry) policy states", async () => {
+    const user = userEvent.setup();
+    let view = await openClientShare(user, {
+      client_get_link_request_policy: () =>
+        linkRequestPolicy({ requestsEnabled: false }),
+    });
+    let dialog = await openRequestDialog(user, "notes.md");
+    expect(
+      await within(dialog).findByText(
+        /Link Requests are off for this Shared Folder\./,
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "Send request" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    view.unmount();
+
+    view = await openClientShare(user, {
+      client_get_link_request_policy: () => {
+        throw { code: "not_found", message: "missing" };
+      },
+    });
+    dialog = await openRequestDialog(user, "notes.md");
+    expect(
+      await within(dialog).findByText(
+        "This Shared Folder is unavailable for Link Requests.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "Retry" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    view.unmount();
+
+    view = await openClientShare(user, {
+      client_get_link_request_policy: () => {
+        throw { code: "forbidden", message: "not a member" };
+      },
+    });
+    dialog = await openRequestDialog(user, "notes.md");
+    expect(
+      await within(dialog).findByText(
+        "Only members of this Tailnet can request links from this Host.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    view.unmount();
+
+    let policyAttempts = 0;
+    view = await openClientShare(user, {
+      client_get_link_request_policy: () => {
+        policyAttempts += 1;
+        if (policyAttempts === 1) {
+          throw { code: "host_offline", message: "offline" };
+        }
+        return linkRequestPolicy({
+          allowedKinds: ["download"],
+          maxExpiryDays: 7,
+        });
+      },
+    });
+    dialog = await openRequestDialog(user, "notes.md");
+    expect(
+      await within(dialog).findByText(
+        "The Host is offline. Link Requests need TailCloud and Tailscale running on the Host.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Retry" }));
+    expect(
+      await within(dialog).findByRole("radio", { name: "Download Link" }),
+    ).toBeInTheDocument();
+    view.unmount();
+  });
+
+  it("shows My requests for this Shared Folder only, handles statuses, copy, empty, errors and Retry", async () => {
+    const user = userEvent.setup();
+    let requests: LinkRequestItem[] = [];
+    let failList = false;
+    const active = linkRequestItem({ id: "req-active" });
+    const expired = linkRequestItem({
+      id: "req-expired",
+      target: "Inbox",
+      kind: "drop",
+      expiryDays: 1,
+      status: "expired",
+      expiresAt: "2020-01-01T00:00:00Z",
+      shareLink: {
+        token: "expired-token",
+        path: "/s/expired-token",
+        kind: "drop",
+        sharedFolderId: "my folder (1)",
+        target: "Inbox",
+        expiryDays: 1,
+        status: "expired",
+        expiresAt: "2020-01-01T00:00:00Z",
+        url: "https://host.example.ts.net/s/expired-token",
+      },
+    });
+    const revoked = linkRequestItem({
+      id: "req-revoked",
+      target: "old.pdf",
+      status: "revoked",
+      shareLink: {
+        token: "revoked-token",
+        path: "/s/revoked-token",
+        kind: "download",
+        sharedFolderId: "my folder (1)",
+        target: "old.pdf",
+        expiryDays: 7,
+        status: "revoked",
+        expiresAt: null,
+        url: "https://host.example.ts.net/s/revoked-token",
+      },
+    });
+    const otherFolder = linkRequestItem({
+      id: "req-other",
+      sharedFolderId: "other folder",
+      target: "other.pdf",
+    });
+    await openClientShare(user, {
+      client_list_link_requests: () => {
+        if (failList) {
+          throw { code: "host_offline", message: "offline" };
+        }
+        return requests;
+      },
+      copy_text: () => undefined,
+    });
+
+    const myRequests = screen.getByRole("region", { name: "My requests" });
+    expect(
+      await within(myRequests).findByText(/No Link Requests yet\./),
+    ).toBeInTheDocument();
+    expect(
+      within(myRequests).getByText("No Link Requests yet. Use Share on a file or folder to request a Download or Drop Link from this Host."),
+    ).toBeInTheDocument();
+
+    requests = [active, expired, revoked, otherFolder];
+    await user.click(within(myRequests).getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect(within(myRequests).getByText("notes.md")).toBeInTheDocument(),
+    );
+    expect(within(myRequests).getByText("old.pdf")).toBeInTheDocument();
+    expect(within(myRequests).queryByText("other.pdf")).not.toBeInTheDocument();
+    expect(within(myRequests).getAllByText("Download")).toHaveLength(2);
+    expect(within(myRequests).getByText("Drop")).toBeInTheDocument();
+    expect(within(myRequests).getByText("Active")).toBeInTheDocument();
+    expect(within(myRequests).getByText("Expired")).toBeInTheDocument();
+    expect(within(myRequests).getByText("Revoked")).toBeInTheDocument();
+    expect(
+      within(myRequests).queryByRole("button", { name: "Revoke" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(myRequests).queryByRole("button", { name: "Delete" }),
+    ).not.toBeInTheDocument();
+
+    const activeRow = within(myRequests)
+      .getByText("notes.md")
+      .closest("tr") as HTMLElement;
+    await user.click(within(activeRow).getByRole("button", { name: "Copy" }));
+    expect(callsTo("copy_text").at(-1)?.[1]).toEqual({
+      text: active.shareLink.url,
+    });
+    expect(
+      await within(myRequests).findByText("Copied to clipboard"),
+    ).toBeInTheDocument();
+
+    failList = true;
+    await user.click(within(myRequests).getByRole("button", { name: "Refresh" }));
+    expect(
+      await within(myRequests).findByText(
+        "The Host is offline. My requests need TailCloud and Tailscale running on the Host.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Select one or more files to upload to this folder."),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("notes.md").length).toBeGreaterThanOrEqual(1);
+
+    failList = false;
+    requests = [
+      { ...active, status: "revoked", shareLink: { ...active.shareLink, status: "revoked" } },
+    ];
+    await user.click(within(myRequests).getByRole("button", { name: "Retry" }));
+    await waitFor(
+      () =>
+        expect(
+          within(myRequests).getByRole("button", { name: "Copy" }),
+        ).toBeEnabled(),
+      { timeout: 2500 },
+    );
+    expect(within(myRequests).queryByText("Expired")).not.toBeInTheDocument();
+    expect(within(myRequests).getByText("Revoked")).toBeInTheDocument();
+  });
+
+  it("explains when a granted link has no Funnel URL yet and disables Copy", async () => {
+    const user = userEvent.setup();
+    let requests: LinkRequestItem[] = [];
+    const noUrl = linkRequestItem({ id: "req-no-url" });
+    noUrl.shareLink = { ...noUrl.shareLink, url: "" };
+    await openClientShare(user, {
+      client_get_link_request_policy: () =>
+        linkRequestPolicy({
+          allowedKinds: ["download"],
+          maxExpiryDays: 7,
+        }),
+      client_submit_link_request: () => {
+        requests = [noUrl];
+        return {
+          granted: true,
+          request: noUrl,
+          reason: null,
+          message: null,
+        };
+      },
+      client_list_link_requests: () => requests,
+    });
+    const dialog = await openRequestDialog(user, "notes.md");
+    const send = await within(dialog).findByRole("button", {
+      name: "Send request",
+    });
+    expect(send).toBeEnabled();
+    await user.click(send);
+    expect(
+      await within(dialog).findByText(/hasn't made this link ready to copy yet/),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "Copy link" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    const myRequests = screen.getByRole("region", { name: "My requests" });
+    expect(await within(myRequests).findByText("notes.md")).toBeInTheDocument();
+    expect(within(myRequests).getByRole("button", { name: "Copy" })).toBeDisabled();
+    expect(
+      within(myRequests).getByText(
+        "The Host hasn't made this link ready to copy yet.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("sends the nested target path relative to the Shared Folder root", async () => {
+    const user = userEvent.setup();
+    const submitCalls: Array<Record<string, unknown>> = [];
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [],
+          tailscaleAvailable: true,
+          hosts: [peerHost()],
+        }),
+      discover_hosts: () => [peerHost()],
+      client_list_shares: () => ["my folder (1)"],
+      client_list_folder: (args) => {
+        const path = (args?.path as string[]) ?? [];
+        if (path.length === 0) {
+          return entries();
+        }
+        return [fileEntry({ name: "inside.txt" })];
+      },
+      client_get_link_request_policy: () =>
+        linkRequestPolicy({
+          allowedKinds: ["download"],
+          maxExpiryDays: 7,
+        }),
+      client_submit_link_request: (args) => {
+        submitCalls.push((args ?? {}) as Record<string, unknown>);
+        return {
+          granted: false,
+          request: null,
+          reason: "kind_not_allowed",
+          message: "Nope.",
+        };
+      },
+    });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /Devices/ }));
+    const hostRow = await screen.findByRole("listitem", { name: "Peer Host" });
+    await user.click(within(hostRow).getByRole("button", { name: "Open" }));
+    await user.click(await screen.findByRole("button", { name: "Open" }));
+    await screen.findByText("notes.md");
+    await user.click(screen.getByRole("button", { name: "Inbox" }));
+    expect(await screen.findByText("inside.txt")).toBeInTheDocument();
+    const row = screen.getByText("inside.txt").closest("tr") as HTMLElement;
+    await user.click(within(row).getByRole("button", { name: "Share" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      await within(dialog).findByRole("radio", { name: "Download Link" }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Send request" }),
+    );
+    await waitFor(() => expect(submitCalls).toHaveLength(1));
+    expect(submitCalls[0]).toMatchObject({
+      sharedFolderId: "my folder (1)",
+      target: "Inbox/inside.txt",
+      kind: "download",
+      expiryDays: 7,
+    });
   });
 });

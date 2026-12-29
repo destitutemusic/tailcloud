@@ -7,6 +7,7 @@ import { DeleteLinkDialog } from "./components/DeleteLinkDialog";
 import { DevicesScreen } from "./components/DevicesScreen";
 import { EditLinkDialog } from "./components/EditLinkDialog";
 import { HomeScreen } from "./components/HomeScreen";
+import { RequestLinkDialog } from "./components/RequestLinkDialog";
 import { HostFolderScreen } from "./components/HostFolderScreen";
 import { LinkLogDialog } from "./components/LinkLogDialog";
 import { NewFolderDialog } from "./components/NewFolderDialog";
@@ -27,6 +28,7 @@ import {
   type CommandError,
   type FileEntry,
   type HostInfo,
+  type LinkRequestItem,
   type QuitWarning,
   type Readiness,
   type Settings,
@@ -210,6 +212,13 @@ export default function App({
     null,
   );
   const [clientUploadErrors, setClientUploadErrors] = useState<string[]>([]);
+  const [clientRequests, setClientRequests] = useState<LinkRequestItem[]>([]);
+  const [clientRequestsLoading, setClientRequestsLoading] = useState(false);
+  const [clientRequestsError, setClientRequestsError] = useState<string | null>(
+    null,
+  );
+  const [requestTarget, setRequestTarget] = useState<FileEntry | null>(null);
+  const clientRequestsRequestRef = useRef(0);
   const folderRequestRef = useRef(0);
 
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -786,6 +795,43 @@ export default function App({
     }
   };
 
+  const loadClientRequests = async (
+    host: HostInfo,
+    showLoading = true,
+  ) => {
+    const requestId = ++clientRequestsRequestRef.current;
+    if (!host.online) {
+      setClientRequestsLoading(false);
+      setClientRequestsError(null);
+      return;
+    }
+    if (showLoading) setClientRequestsLoading(true);
+    setClientRequestsError(null);
+    try {
+      const requests = await api.clientListLinkRequests(host.magicDnsName);
+      if (requestId !== clientRequestsRequestRef.current) return;
+      setClientRequests(requests);
+    } catch (error) {
+      if (requestId !== clientRequestsRequestRef.current) return;
+      const mapped = toCommandError(error, "host_offline");
+      if (mapped.code === "host_offline") {
+        setClientRequestsError(
+          "The Host is offline. My requests need TailCloud and Tailscale running on the Host.",
+        );
+      } else if (mapped.code === "forbidden") {
+        setClientRequestsError(
+          "Only members of this Tailnet can see Link Requests.",
+        );
+      } else {
+        setClientRequestsError("Couldn't load My requests. Try again.");
+      }
+    } finally {
+      if (requestId === clientRequestsRequestRef.current) {
+        setClientRequestsLoading(false);
+      }
+    }
+  };
+
   const handleOpenHost = (host: HostInfo) => {
     setSelectedHost(host);
     setClientShares([]);
@@ -800,6 +846,11 @@ export default function App({
     setClientDownloadingName(null);
     setClientActionError(null);
     setClientUploadErrors([]);
+    clientRequestsRequestRef.current += 1;
+    setClientRequests([]);
+    setClientRequestsLoading(false);
+    setClientRequestsError(null);
+    setRequestTarget(null);
     setScreen("client-folders");
     void loadClientShares(host, true);
   };
@@ -820,8 +871,14 @@ export default function App({
     setClientDownloadingName(null);
     setClientActionError(null);
     setClientUploadErrors([]);
+    clientRequestsRequestRef.current += 1;
+    setClientRequests([]);
+    setClientRequestsLoading(false);
+    setClientRequestsError(null);
+    setRequestTarget(null);
     setScreen("client-files");
     void loadClientFolder(host, share, [], true);
+    void loadClientRequests(host, true);
   };
 
   const handleBackToClientFolders = () => {
@@ -835,6 +892,7 @@ export default function App({
     setDeleteTarget(null);
     setDeletePending(false);
     setDeleteError(null);
+    setRequestTarget(null);
     setActiveShare(null);
     setClientPath([]);
     setClientEntries([]);
@@ -843,6 +901,10 @@ export default function App({
     setClientDownloadingName(null);
     setClientActionError(null);
     setClientUploadErrors([]);
+    clientRequestsRequestRef.current += 1;
+    setClientRequests([]);
+    setClientRequestsLoading(false);
+    setClientRequestsError(null);
     setScreen("client-folders");
     if (host) void loadClientShares(host, false);
   };
@@ -883,6 +945,7 @@ export default function App({
       if (!updated.online) return;
       if (screen === "client-files" && activeShare) {
         void loadClientFolder(updated, activeShare, clientPath, true);
+        void loadClientRequests(updated, true);
       } else {
         void loadClientShares(updated, true);
       }
@@ -890,6 +953,7 @@ export default function App({
     }
     if (screen === "client-files" && activeShare) {
       void loadClientFolder(current, activeShare, clientPath, true);
+      void loadClientRequests(current, true);
     } else {
       void loadClientShares(current, true);
     }
@@ -1341,10 +1405,17 @@ export default function App({
             downloadingName={clientDownloadingName}
             actionError={clientActionError}
             uploadErrors={clientUploadErrors}
+            requests={clientRequests}
+            requestsLoading={clientRequestsLoading}
+            requestsError={clientRequestsError}
+            nowSeconds={nowSeconds}
             onRetry={() => void handleClientRetry()}
             onUpload={() => void handleClientUpload()}
             onNewFolder={openNewFolderDialog}
             onDownload={(entry) => void handleClientDownload(entry)}
+            onShare={(entry) => setRequestTarget(entry)}
+            onRefreshRequests={() => void loadClientRequests(host, true)}
+            onCopyLink={(url) => api.copyText(url)}
             onRename={(entry) => {
               setRenameError(null);
               setRenameTarget(entry);
@@ -1461,6 +1532,20 @@ export default function App({
             }
           }}
           onConfirm={() => void handleDeleteLinkConfirm()}
+        />
+      ) : null}
+
+      {requestTarget && host && activeShare ? (
+        <RequestLinkDialog
+          key={`${host.nodeId}:${activeShare}:${clientPath.join("/")}:${requestTarget.name}`}
+          host={host}
+          share={activeShare}
+          path={clientPath}
+          entry={requestTarget}
+          onClose={() => setRequestTarget(null)}
+          onGranted={() => {
+            if (host) void loadClientRequests(host, false);
+          }}
         />
       ) : null}
 

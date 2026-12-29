@@ -1,6 +1,12 @@
-import type { CommandError, FileEntry, HostInfo } from "../lib/bridge";
+import type {
+  CommandError,
+  FileEntry,
+  HostInfo,
+  LinkRequestItem,
+} from "../lib/bridge";
 import { formatLastSeen, humanShareLabel } from "../lib/files";
 import { AccessDeniedPanel } from "./AccessDeniedPanel";
+import { ClientRequestsSection } from "./ClientRequestsSection";
 import { FileTable } from "./FileTable";
 import { HostOfflinePanel } from "./HostOfflinePanel";
 import { TaildriveUnreachablePanel } from "./TaildriveUnreachablePanel";
@@ -22,10 +28,15 @@ interface ClientFilesScreenProps {
   downloadingName: string | null;
   actionError: string | null;
   uploadErrors: string[];
+  requests: LinkRequestItem[];
+  requestsLoading: boolean;
+  requestsError: string | null;
+  nowSeconds: number;
   onRetry: () => void;
   onUpload: () => void;
   onNewFolder: () => void;
   onDownload: (entry: FileEntry) => void;
+  onShare: (entry: FileEntry) => void;
   onRename: (entry: FileEntry) => void;
   onDelete: (entry: FileEntry) => void;
   onOpenFolder: (entry: FileEntry) => void;
@@ -33,6 +44,8 @@ interface ClientFilesScreenProps {
   onBackToHost: () => void;
   onCopySnippet: () => void;
   onOpenAdmin: () => void;
+  onRefreshRequests: () => void;
+  onCopyLink: (url: string) => Promise<void> | void;
 }
 
 export function ClientFilesScreen({
@@ -46,10 +59,15 @@ export function ClientFilesScreen({
   downloadingName,
   actionError,
   uploadErrors,
+  requests,
+  requestsLoading,
+  requestsError,
+  nowSeconds,
   onRetry,
   onUpload,
   onNewFolder,
   onDownload,
+  onShare,
   onRename,
   onDelete,
   onOpenFolder,
@@ -57,6 +75,8 @@ export function ClientFilesScreen({
   onBackToHost,
   onCopySnippet,
   onOpenAdmin,
+  onRefreshRequests,
+  onCopyLink,
 }: ClientFilesScreenProps) {
   if (!host.online) {
     return (
@@ -118,6 +138,9 @@ export function ClientFilesScreen({
 
   const busy = loading || upload !== null || downloadingName !== null;
   const shareLabel = humanShareLabel(share);
+  const folderRequests = requests.filter(
+    (request) => request.sharedFolderId === share,
+  );
 
   return (
     <>
@@ -224,6 +247,16 @@ export function ClientFilesScreen({
           entries={entries}
           disabled={busy}
           onOpenFolder={onOpenFolder}
+          renderInlineActions={(entry) => (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => onShare(entry)}
+              disabled={busy}
+            >
+              Share
+            </button>
+          )}
           renderActions={(entry, closeMenu) => (
             <>
               <button
@@ -272,6 +305,14 @@ export function ClientFilesScreen({
           )}
         />
       ) : null}
+      <ClientRequestsSection
+        requests={folderRequests}
+        loading={requestsLoading}
+        error={requestsError}
+        nowSeconds={nowSeconds}
+        onRefresh={onRefreshRequests}
+        onCopy={onCopyLink}
+      />
     </>
   );
 }

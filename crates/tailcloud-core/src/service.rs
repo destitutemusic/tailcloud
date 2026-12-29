@@ -20,7 +20,8 @@ use crate::clock::{iso_from_epoch, Clock};
 use crate::funnel::sync_funnel;
 use crate::hello::{HelloPayload, HELLO_PATH};
 use crate::links::{
-    hash_link_password, notify_if_alerts_enabled, LinkNotifier, LINK_EVENT_CREATED,
+    hash_link_password, notify_if_alerts_enabled, recipient_url, remembered_funnel_hostname,
+    remembered_funnel_port, LinkNotifier, LINK_EVENT_CREATED,
 };
 use crate::store::{
     LinkEvent, LinkRequestPolicy, ShareLink, Store, StoredLinkRequest, KIND_DROP, TARGET_KIND_FILE,
@@ -497,6 +498,9 @@ struct ShareLinkView {
     expiry_days: Option<u32>,
     status: String,
     expires_at: Option<String>,
+    /// Exact public URL served by the Host's link server; empty when the Host
+    /// does not yet know a Funnel hostname/port for this store.
+    url: String,
 }
 
 #[derive(Serialize)]
@@ -539,7 +543,17 @@ fn request_status(record: &StoredLinkRequest, now: i64) -> &'static str {
     }
 }
 
-fn request_view(record: &StoredLinkRequest, now: i64) -> LinkRequestView {
+fn share_link_view_url(store: &Store, token: &str) -> String {
+    match (
+        remembered_funnel_hostname(store),
+        remembered_funnel_port(store),
+    ) {
+        (Some(host), Some(port)) => recipient_url(&host, port, token),
+        _ => String::new(),
+    }
+}
+
+fn request_view(store: &Store, record: &StoredLinkRequest, now: i64) -> LinkRequestView {
     let status = request_status(record, now).to_string();
     let expires_at = record.expires_at.map(iso_from_epoch);
     LinkRequestView {
@@ -562,6 +576,7 @@ fn request_view(record: &StoredLinkRequest, now: i64) -> LinkRequestView {
             expiry_days: record.expiry_days,
             status,
             expires_at,
+            url: share_link_view_url(store, &record.token),
         },
     }
 }
@@ -742,7 +757,7 @@ async fn handle_submit_request(
         StatusCode::OK,
         &GrantedResponse {
             granted: true,
-            request: request_view(&record, now),
+            request: request_view(&store, &record, now),
         },
     )
 }
@@ -788,7 +803,7 @@ fn handle_list_requests(state: &HostServiceInner, caller: &CallerAuth) -> Respon
     let now = state.clock.now_epoch_secs();
     let requests = records
         .iter()
-        .map(|record| request_view(record, now))
+        .map(|record| request_view(&store, record, now))
         .collect();
     json_response(StatusCode::OK, &LinkRequestListResponse { requests })
 }

@@ -55,33 +55,34 @@ export function FileTable({
             </td>
             <td className="num">{entry.modified ?? "—"}</td>
             <td className="num">
-              {renderInlineActions ? (
+              {renderInlineActions || renderActions ? (
                 <span className="inline-actions">
-                  {renderInlineActions(entry)}
-                </span>
-              ) : renderActions ? (
-                <div className="row-menu">
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    aria-label={`Actions for ${entry.name}`}
-                    aria-haspopup="menu"
-                    aria-expanded={openMenu === entry.name}
-                    onClick={() =>
-                      setOpenMenu((current) =>
-                        current === entry.name ? null : entry.name,
-                      )
-                    }
-                    disabled={disabled}
-                  >
-                    ⋯
-                  </button>
-                  {openMenu === entry.name ? (
-                    <div className="row-menu-panel" role="menu">
-                      {renderActions(entry, () => setOpenMenu(null))}
+                  {renderInlineActions ? renderInlineActions(entry) : null}
+                  {renderActions ? (
+                    <div className="row-menu">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`Actions for ${entry.name}`}
+                        aria-haspopup="menu"
+                        aria-expanded={openMenu === entry.name}
+                        onClick={() =>
+                          setOpenMenu((current) =>
+                            current === entry.name ? null : entry.name,
+                          )
+                        }
+                        disabled={disabled}
+                      >
+                        ⋯
+                      </button>
+                      {openMenu === entry.name ? (
+                        <div className="row-menu-panel" role="menu">
+                          {renderActions(entry, () => setOpenMenu(null))}
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
-                </div>
+                </span>
               ) : null}
             </td>
           </tr>

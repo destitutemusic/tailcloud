@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod funnel;
 pub mod hello;
 pub mod host;
+pub mod link_client;
 pub mod links;
 pub mod service;
 pub mod store;
