@@ -12,9 +12,9 @@ use tailcloud_core::clock::format_display_time;
 use tailcloud_core::host::{list_local_folder, shared_folder_availability};
 use tailcloud_core::store::{SharedFolder, Store};
 use tailcloud_core::taildrive::{
-    encode_segment, parse_propfind_response, validate_item_name, CleartextConfig, TaildriveClient,
-    TaildriveConfig, TaildriveError, DEFAULT_TAILDRIVE_BASE_URL, DEFAULT_TAILDRIVE_TIMEOUT,
-    TAILDRIVE_HOST,
+    encode_segment, machine_segment_from_magic_dns_name, parse_propfind_response,
+    validate_item_name, CleartextConfig, TaildriveClient, TaildriveConfig, TaildriveError,
+    DEFAULT_TAILDRIVE_BASE_URL, DEFAULT_TAILDRIVE_TIMEOUT, TAILDRIVE_HOST,
 };
 use tailcloud_core::tailscale::{DriveShare, TailscaleAdapter, TailscaleError, TailscaleStatus};
 
@@ -1166,4 +1166,120 @@ fn host_local_listing_and_missing_share_detection() {
     let failing = FakeDrive::failing();
     let availability = shared_folder_availability(&failing, &folders);
     assert!(availability.values().all(|available| *available));
+}
+
+#[test]
+fn mobile_taildrive_context_discovers_from_root_and_supports_all_file_operations() {
+    let stub = StubWebDav::start(initial_state());
+    let client = stub.client();
+    let dir = tempfile::tempdir().unwrap();
+
+    assert_eq!(
+        machine_segment_from_magic_dns_name("host-box.tail123.ts.net."),
+        "host-box"
+    );
+    assert_eq!(machine_segment_from_magic_dns_name(""), "");
+
+    // No LocalAPI status: root PROPFIND walk finds the non-email tailnet,
+    // matching machine and its shares.
+    let context = client
+        .discover_host_context("host-box")
+        .unwrap()
+        .expect("Taildrive host context");
+    assert_eq!(context.tailnet, "example.com");
+    assert_eq!(context.machine, "host-box");
+    assert_eq!(
+        context
+            .shares
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["documents", "my folder (1)"]
+    );
+    let requests = stub.requests();
+    assert!(requests
+        .iter()
+        .any(|request| { request.method == "PROPFIND" && request.raw_path == "/" }));
+    assert!(requests
+        .iter()
+        .any(|request| { request.method == "PROPFIND" && request.raw_path == "/example.com/" }));
+    assert!(requests.iter().any(|request| {
+        request.method == "PROPFIND" && request.raw_path == "/example.com/host-box/"
+    }));
+    assert!(client
+        .discover_host_context("missing-box")
+        .unwrap()
+        .is_none());
+
+    let tailnet = context.tailnet.as_str();
+    let machine = context.machine.as_str();
+
+    // Browse.
+    let entries = client
+        .list_directory(tailnet, machine, "documents", &[])
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Inbox", "notes.md", "Q3 report.pdf"]
+    );
+
+    // Download/open path.
+    let downloaded = dir.path().join("Q3 report.pdf");
+    client
+        .download_file(
+            tailnet,
+            machine,
+            "documents",
+            &["Q3 report.pdf".to_string()],
+            &downloaded,
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(&downloaded).unwrap(), b"PDFDATA");
+
+    // Upload, new folder, rename, delete.
+    let local_upload = dir.path().join("mobile upload.txt");
+    std::fs::write(&local_upload, b"from phone").unwrap();
+    let uploaded_name = client
+        .upload_file(
+            tailnet,
+            machine,
+            "documents",
+            &["Inbox".to_string()],
+            &local_upload,
+        )
+        .unwrap();
+    assert_eq!(uploaded_name, "mobile upload.txt");
+    assert_eq!(
+        stub.requests().last().unwrap().raw_path,
+        "/example.com/host-box/documents/Inbox/mobile%20upload.txt"
+    );
+
+    client
+        .create_folder(tailnet, machine, "documents", &[], "Phone Folder")
+        .unwrap();
+    assert_eq!(stub.requests().last().unwrap().method, "MKCOL");
+    client
+        .rename_item(
+            tailnet,
+            machine,
+            "documents",
+            &[],
+            "Phone Folder",
+            "Renamed Folder",
+        )
+        .unwrap();
+    assert_eq!(stub.requests().last().unwrap().method, "MOVE");
+    client
+        .delete_item(tailnet, machine, "documents", &[], "Renamed Folder")
+        .unwrap();
+    assert_eq!(stub.requests().last().unwrap().method, "DELETE");
+    let after = client
+        .list_directory(tailnet, machine, "documents", &[])
+        .unwrap();
+    assert!(after
+        .iter()
+        .all(|entry| entry.name != "Phone Folder" && entry.name != "Renamed Folder"));
 }

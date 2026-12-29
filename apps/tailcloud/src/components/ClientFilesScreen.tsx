@@ -32,6 +32,9 @@ interface ClientFilesScreenProps {
   requestsLoading: boolean;
   requestsError: string | null;
   nowSeconds: number;
+  sharedFiles: string[];
+  onUploadSharedFiles: () => void;
+  onDismissSharedFiles: () => void;
   onRetry: () => void;
   onUpload: () => void;
   onNewFolder: () => void;
@@ -63,6 +66,9 @@ export function ClientFilesScreen({
   requestsLoading,
   requestsError,
   nowSeconds,
+  sharedFiles,
+  onUploadSharedFiles,
+  onDismissSharedFiles,
   onRetry,
   onUpload,
   onNewFolder,
@@ -214,6 +220,34 @@ export function ClientFilesScreen({
           {uploadErrors.map((message) => (
             <div key={message}>{message}</div>
           ))}
+        </div>
+      ) : null}
+      {sharedFiles.length > 0 ? (
+        <div className="callout client-shared-banner">
+          <span>
+            <strong>
+              {sharedFiles.length} file{sharedFiles.length === 1 ? "" : "s"}{" "}
+              shared to TailCloud.
+            </strong>{" "}
+            Upload them to this Shared Folder.
+          </span>
+          <span className="inline-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={onUploadSharedFiles}
+              disabled={busy}
+            >
+              Upload shared files
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={onDismissSharedFiles}
+            >
+              Dismiss
+            </button>
+          </span>
         </div>
       ) : null}
 

@@ -2,7 +2,9 @@ node_modules/
 dist/
 build/
 target/
-apps/tailcloud/src-tauri/gen/
+apps/tailcloud/src-tauri/gen/*
+!apps/tailcloud/src-tauri/gen/android/
+!apps/tailcloud/src-tauri/gen/apple/
 *.tsbuildinfo
 
 .env

@@ -136,6 +136,27 @@ impl From<io::Error> for TaildriveError {
 
 pub type TaildriveResult<T> = Result<T, TaildriveError>;
 
+/// Mobile Taildrive context discovered from the WebDAV root: the tailnet and
+/// machine segments plus the Host's shares. Avoids needing LocalAPI `status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaildriveHostContext {
+    pub tailnet: String,
+    pub machine: String,
+    pub shares: Vec<WebDavEntry>,
+}
+
+/// Extracts the MagicDNS machine segment (`host` from `host.tailnet.ts.net.`),
+/// used to locate the Host's Taildrive machine folder without LocalAPI.
+pub fn machine_segment_from_magic_dns_name(magic_dns_name: &str) -> String {
+    magic_dns_name
+        .trim()
+        .trim_end_matches('.')
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
 /// One entry parsed from a PROPFIND `multistatus` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebDavEntry {
@@ -324,6 +345,33 @@ impl TaildriveClient {
         let segments = vec![tailnet.to_string(), machine.to_string()];
         let url = self.url_for_segments(&segments, true);
         self.propfind(&url, &segments)
+    }
+
+    /// Mobile Clients have no LocalAPI `status`; walk root `/` →
+    /// `/<tailnet>/` → `/<machine>/` to derive the Host's tailnet, machine
+    /// segment and Shared Folders. Returns `None` when no tailnet exposes the
+    /// machine segment. Desktop Clients keep using LocalAPI `status`.
+    pub fn discover_host_context(
+        &self,
+        machine: &str,
+    ) -> TaildriveResult<Option<TaildriveHostContext>> {
+        validate_item_name(machine)?;
+        let root = self.discover_root()?;
+        for tailnet_entry in root.iter().filter(|entry| entry.is_dir) {
+            let tailnet = tailnet_entry.name.clone();
+            let machines = self.list_machines(&tailnet)?;
+            let Some(machine_entry) = find_named(&machines, machine) else {
+                continue;
+            };
+            let machine_name = machine_entry.name.clone();
+            let shares = self.list_shares(&tailnet, &machine_name)?;
+            return Ok(Some(TaildriveHostContext {
+                tailnet,
+                machine: machine_name,
+                shares,
+            }));
+        }
+        Ok(None)
     }
 
     /// Walks root `/` → `/<tailnet>/` → `/<machine>/` to derive a Host's

@@ -2,9 +2,11 @@
 //! `whois`-gated Link Request routes) and the mobile presence listener
 //! (`POST /hello`, unauthenticated).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::net::{SocketAddr, TcpListener};
+use std::fs;
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -810,9 +812,110 @@ fn handle_list_requests(state: &HostServiceInner, caller: &CallerAuth) -> Respon
 
 // ---- Mobile listener --------------------------------------------------------------------------
 
+/// Persisted Host node-id pins across mobile app restarts. Keys are the
+/// normalized lowercase MagicDNS name.
+pub trait HostPinStore: Send + Sync {
+    fn load(&self, host_key: &str) -> Option<String>;
+    fn save(&self, host_key: &str, node_id: &str);
+}
+
+/// In-memory pin store (tests and ephemeral sessions).
+#[derive(Debug, Default)]
+pub struct MemoryHostPinStore {
+    pins: Mutex<BTreeMap<String, String>>,
+}
+
+impl MemoryHostPinStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl HostPinStore for MemoryHostPinStore {
+    fn load(&self, host_key: &str) -> Option<String> {
+        self.pins.lock().ok()?.get(host_key).cloned()
+    }
+
+    fn save(&self, host_key: &str, node_id: &str) {
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.insert(host_key.to_string(), node_id.to_string());
+        }
+    }
+}
+
+/// JSON-file-backed pin store; saves atomically via a temporary file.
+#[derive(Debug)]
+pub struct FileHostPinStore {
+    path: PathBuf,
+    io_lock: Mutex<()>,
+}
+
+impl FileHostPinStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_map(&self) -> BTreeMap<String, String> {
+        fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_map(&self, map: &BTreeMap<String, String>) {
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(map) else {
+            return;
+        };
+        let mut temp = self.path.as_os_str().to_os_string();
+        temp.push(".tmp");
+        let temp_path = PathBuf::from(temp);
+        if fs::write(&temp_path, bytes).is_ok() {
+            let _ = fs::rename(&temp_path, &self.path);
+        }
+    }
+}
+
+impl HostPinStore for FileHostPinStore {
+    fn load(&self, host_key: &str) -> Option<String> {
+        let _guard = self.io_lock.lock().ok()?;
+        self.read_map().get(host_key).cloned()
+    }
+
+    fn save(&self, host_key: &str, node_id: &str) {
+        let Ok(_guard) = self.io_lock.lock() else {
+            return;
+        };
+        let mut map = self.read_map();
+        map.insert(host_key.to_string(), node_id.to_string());
+        self.write_map(&map);
+    }
+}
+
+/// Hosts are marked Offline after missing two ~30 s announcement cycles plus
+/// a small margin.
+pub const DEFAULT_MOBILE_OFFLINE_AFTER_SECS: i64 = 75;
+
+const MOBILE_HELLO_BURST: f64 = 10.0;
+const MOBILE_HELLO_REFILL_PER_SEC: f64 = 1.0;
+
 pub struct MobileListenerConfig {
     pub bind_addr: SocketAddr,
     pub clock: Arc<dyn Clock>,
+    pub pin_store: Arc<dyn HostPinStore>,
+    pub offline_after_secs: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -850,11 +953,21 @@ pub struct AnnouncedHost {
     pub pending_node_id: Option<String>,
     pub display_name: String,
     pub last_seen: i64,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MobileRateBucket {
+    tokens: f64,
+    last_refill: i64,
 }
 
 struct MobileState {
     hosts: Mutex<BTreeMap<String, AnnouncedHost>>,
     clock: Arc<dyn Clock>,
+    pin_store: Arc<dyn HostPinStore>,
+    offline_after_secs: i64,
+    rate: Mutex<HashMap<IpAddr, MobileRateBucket>>,
 }
 
 /// Mobile Client listener on port 47800 (or a loopback test address).
@@ -869,6 +982,9 @@ impl MobileListener {
         let state = Arc::new(MobileState {
             hosts: Mutex::new(BTreeMap::new()),
             clock: config.clock,
+            pin_store: config.pin_store,
+            offline_after_secs: config.offline_after_secs,
+            rate: Mutex::new(HashMap::new()),
         });
         let router: Router = Router::new()
             .fallback(mobile_dispatch)
@@ -885,23 +1001,44 @@ impl MobileListener {
         self.server.shutdown();
     }
 
-    /// Current announcements (sorted by MagicDNS name).
+    /// Current announcements (sorted by MagicDNS name), with Online/Offline
+    /// derived from the injected clock.
     pub fn announced_hosts(&self) -> Vec<AnnouncedHost> {
-        self.state
+        let now = self.state.clock.now_epoch_secs();
+        let offline_after = self.state.offline_after_secs;
+        let mut hosts: Vec<AnnouncedHost> = self
+            .state
             .hosts
             .lock()
-            .map(|hosts| hosts.values().cloned().collect())
-            .unwrap_or_default()
+            .map(|hosts| {
+                hosts
+                    .values()
+                    .map(|host| {
+                        let mut host = host.clone();
+                        host.online = now.saturating_sub(host.last_seen) <= offline_after;
+                        host
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        hosts.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+                .then_with(|| a.magic_dns_name.cmp(&b.magic_dns_name))
+        });
+        hosts
     }
 
-    /// Confirms a pending node-id change for a Host, pinning the new node id.
-    /// Returns the newly pinned node id when a change was pending.
+    /// Confirms a pending node-id change for a Host, pinning and persisting the
+    /// new node id. Returns the newly pinned node id when a change was pending.
     pub fn confirm_node_change(&self, magic_dns_name: &str) -> Option<String> {
         let key = magic_dns_name.trim_end_matches('.').to_ascii_lowercase();
         let mut hosts = self.state.hosts.lock().ok()?;
         let entry = hosts.get_mut(&key)?;
         let pending = entry.pending_node_id.take()?;
         entry.pinned_node_id = pending.clone();
+        self.state.pin_store.save(&key, &pending);
         Some(pending)
     }
 
@@ -922,7 +1059,33 @@ struct OkBody {
     ok: bool,
 }
 
-async fn mobile_dispatch(State(state): State<Arc<MobileState>>, request: Request) -> Response {
+fn allow_mobile_hello(state: &MobileState, ip: IpAddr, now: i64) -> bool {
+    let Ok(mut rate) = state.rate.lock() else {
+        return false;
+    };
+    let bucket = rate.entry(ip).or_insert(MobileRateBucket {
+        tokens: MOBILE_HELLO_BURST,
+        last_refill: now,
+    });
+    let elapsed = now.saturating_sub(bucket.last_refill).max(0) as f64;
+    if elapsed > 0.0 {
+        bucket.tokens =
+            (bucket.tokens + elapsed * MOBILE_HELLO_REFILL_PER_SEC).min(MOBILE_HELLO_BURST);
+        bucket.last_refill = now;
+    }
+    if bucket.tokens >= 1.0 {
+        bucket.tokens -= 1.0;
+        true
+    } else {
+        false
+    }
+}
+
+async fn mobile_dispatch(
+    State(state): State<Arc<MobileState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     if path != HELLO_PATH {
@@ -930,6 +1093,10 @@ async fn mobile_dispatch(State(state): State<Arc<MobileState>>, request: Request
     }
     if method != Method::POST {
         return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    }
+    let now = state.clock.now_epoch_secs();
+    if !allow_mobile_hello(&state, peer.ip(), now) {
+        return error_response(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let body = match axum::body::to_bytes(request.into_body(), 16 * 1024).await {
         Ok(body) => body,
@@ -945,26 +1112,41 @@ async fn mobile_dispatch(State(state): State<Arc<MobileState>>, request: Request
     };
     let normalized_name = hello.normalized_magic_dns_name();
     let key = normalized_name.to_ascii_lowercase();
-    let now = state.clock.now_epoch_secs();
+    let persisted_pin = state.pin_store.load(&key);
     let Ok(mut hosts) = state.hosts.lock() else {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "listener_unavailable");
     };
     match hosts.get_mut(&key) {
         None => {
+            let pinned_node_id = match persisted_pin {
+                Some(pin) => pin,
+                None => {
+                    state.pin_store.save(&key, &hello.node_id);
+                    hello.node_id.clone()
+                }
+            };
+            let pending_node_id = if hello.node_id == pinned_node_id {
+                None
+            } else {
+                Some(hello.node_id.clone())
+            };
             hosts.insert(
                 key,
                 AnnouncedHost {
                     magic_dns_name: normalized_name,
-                    node_id: hello.node_id.clone(),
-                    pinned_node_id: hello.node_id,
-                    pending_node_id: None,
+                    node_id: hello.node_id,
+                    pinned_node_id,
+                    pending_node_id,
                     display_name: hello.display_name,
                     last_seen: now,
+                    online: true,
                 },
             );
         }
         Some(entry) => {
             entry.last_seen = now;
+            entry.online = true;
+            entry.node_id = hello.node_id.clone();
             if hello.node_id == entry.pinned_node_id {
                 entry.pending_node_id = None;
                 entry.display_name = hello.display_name;

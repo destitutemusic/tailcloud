@@ -10,6 +10,7 @@ import { HomeScreen } from "./components/HomeScreen";
 import { RequestLinkDialog } from "./components/RequestLinkDialog";
 import { HostFolderScreen } from "./components/HostFolderScreen";
 import { LinkLogDialog } from "./components/LinkLogDialog";
+import { MobileHostsScreen } from "./components/MobileHostsScreen";
 import { NewFolderDialog } from "./components/NewFolderDialog";
 import { PolicyStepScreen, type PolicyRequirement } from "./components/PolicyStepScreen";
 import { PortBusyScreen } from "./components/PortBusyScreen";
@@ -125,6 +126,11 @@ export default function App({
   refreshIntervalMs = 30_000,
 }: AppProps = {}) {
   const nowSeconds = useNowSeconds(clock, refreshIntervalMs);
+  const [platform, setPlatform] = useState<"desktop" | "mobile">("desktop");
+  const [mobileListenerError, setMobileListenerError] = useState<string | null>(
+    null,
+  );
+  const [sharedFiles, setSharedFiles] = useState<string[]>([]);
   const [screen, setScreen] = useState<Screen>("loading");
   const [folders, setFolders] = useState<SharedFolder[]>([]);
   const [settings, setSettings] = useState<Settings>({
@@ -259,6 +265,8 @@ export default function App({
       .bootstrap()
       .then((data) => {
         if (!active) return;
+        setPlatform(data.platform === "mobile" ? "mobile" : "desktop");
+        setMobileListenerError(data.mobileListenerError ?? null);
         setFolders(data.folders);
         setSettings(data.settings);
         setTailscaleAvailable(data.tailscaleAvailable);
@@ -288,14 +296,49 @@ export default function App({
   const loaded = screen !== "loading";
   useEffect(() => {
     if (!loaded) return;
-    const timer = window.setInterval(() => {
-      void api
-        .discoverHosts()
-        .then((next) => setHosts(next))
-        .catch(() => {});
-    }, 30_000);
+    const timer = window.setInterval(
+      () => {
+        void api
+          .discoverHosts()
+          .then((next) => setHosts(next))
+          .catch(() => {});
+      },
+      platform === "mobile" ? 5_000 : 30_000,
+    );
     return () => window.clearInterval(timer);
-  }, [loaded]);
+  }, [loaded, platform]);
+
+  useEffect(() => {
+    if (platform !== "mobile") return;
+    let active = true;
+    const poll = () => {
+      void api
+        .mobileTakeSharedFiles()
+        .then((files) => {
+          if (!active || files.length === 0) return;
+          setSharedFiles((previous) =>
+            Array.from(new Set([...previous, ...files])),
+          );
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 3_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [platform]);
+
+  const handleConfirmNodeChange = async (host: HostInfo) => {
+    const next = await api.confirmHostNodeChange(host.magicDnsName);
+    setHosts(next);
+  };
+
+  const handleRejectNodeChange = async (host: HostInfo) => {
+    const next = await api.rejectHostNodeChange(host.magicDnsName);
+    setHosts(next);
+  };
 
   const checkTailscale = async (): Promise<TailscaleCheck | null> => {
     try {
@@ -959,7 +1002,34 @@ export default function App({
     }
   };
 
-  const handleClientUpload = async () => {
+  const uploadClientPaths = async (
+    host: HostInfo,
+    share: string,
+    path: string[],
+    selected: string[],
+  ) => {
+    const failures: string[] = [];
+    for (let index = 0; index < selected.length; index += 1) {
+      const localPath = selected[index];
+      const name = folderNameFromPath(localPath);
+      setClientUpload({ current: index + 1, total: selected.length, name });
+      try {
+        await api.clientUploadFile(
+          host.magicDnsName,
+          share,
+          path,
+          localPath,
+        );
+      } catch {
+        failures.push(`Couldn't upload ${name}. Try again.`);
+      }
+    }
+    setClientUpload(null);
+    setClientUploadErrors(failures);
+    void loadClientFolder(host, share, path, true);
+  };
+
+  const clientUploadReady = (): HostInfo | null => {
     const host = activeHost;
     if (
       !host ||
@@ -969,8 +1039,14 @@ export default function App({
       clientUpload !== null ||
       clientDownloadingName !== null
     ) {
-      return;
+      return null;
     }
+    return host;
+  };
+
+  const handleClientUpload = async () => {
+    const host = clientUploadReady();
+    if (!host || !activeShare) return;
     setClientActionError(null);
     setClientUploadErrors([]);
     let selected: string[];
@@ -981,25 +1057,17 @@ export default function App({
       return;
     }
     if (!selected || selected.length === 0) return;
-    const failures: string[] = [];
-    for (let index = 0; index < selected.length; index += 1) {
-      const localPath = selected[index];
-      const name = folderNameFromPath(localPath);
-      setClientUpload({ current: index + 1, total: selected.length, name });
-      try {
-        await api.clientUploadFile(
-          host.magicDnsName,
-          activeShare,
-          clientPath,
-          localPath,
-        );
-      } catch {
-        failures.push(`Couldn't upload ${name}. Try again.`);
-      }
-    }
-    setClientUpload(null);
-    setClientUploadErrors(failures);
-    void loadClientFolder(host, activeShare, clientPath, true);
+    await uploadClientPaths(host, activeShare, clientPath, selected);
+  };
+
+  const handleUploadSharedFiles = async () => {
+    const host = clientUploadReady();
+    if (!host || !activeShare || sharedFiles.length === 0) return;
+    const files = sharedFiles;
+    setSharedFiles([]);
+    setClientActionError(null);
+    setClientUploadErrors([]);
+    await uploadClientPaths(host, activeShare, clientPath, files);
   };
 
   const handleClientDownload = async (entry: FileEntry) => {
@@ -1176,7 +1244,11 @@ export default function App({
   let headerActions: ReactNode = null;
 
   if (screen === "devices") {
-    header = <h1 className="header-title">Devices</h1>;
+    header = (
+      <h1 className="header-title">
+        {platform === "mobile" ? "Hosts" : "Devices"}
+      </h1>
+    );
     headerActions = (
       <button
         type="button"
@@ -1339,16 +1411,29 @@ export default function App({
         onRecheckTailscale={handleHomeRecheckTailscale}
         header={header}
         actions={headerActions}
+        mobile={platform === "mobile"}
       >
         {screen === "devices" ? (
-          <DevicesScreen
-            hosts={hosts}
-            loading={hostsLoading}
-            tailscaleAvailable={tailscaleAvailable}
-            onRefresh={() => void refreshHosts(true)}
-            onRecheckTailscale={handleHomeRecheckTailscale}
-            onOpenHost={handleOpenHost}
-          />
+          platform === "mobile" ? (
+            <MobileHostsScreen
+              hosts={hosts}
+              loading={hostsLoading}
+              listenerError={mobileListenerError}
+              onRefresh={() => void refreshHosts(true)}
+              onOpenHost={handleOpenHost}
+              onConfirmNodeChange={handleConfirmNodeChange}
+              onRejectNodeChange={handleRejectNodeChange}
+            />
+          ) : (
+            <DevicesScreen
+              hosts={hosts}
+              loading={hostsLoading}
+              tailscaleAvailable={tailscaleAvailable}
+              onRefresh={() => void refreshHosts(true)}
+              onRecheckTailscale={handleHomeRecheckTailscale}
+              onOpenHost={handleOpenHost}
+            />
+          )
         ) : screen === "settings" ? (
           <SettingsScreen
             settings={settings}
@@ -1409,6 +1494,9 @@ export default function App({
             requestsLoading={clientRequestsLoading}
             requestsError={clientRequestsError}
             nowSeconds={nowSeconds}
+            sharedFiles={sharedFiles}
+            onUploadSharedFiles={() => void handleUploadSharedFiles()}
+            onDismissSharedFiles={() => setSharedFiles([])}
             onRetry={() => void handleClientRetry()}
             onUpload={() => void handleClientUpload()}
             onNewFolder={openNewFolderDialog}

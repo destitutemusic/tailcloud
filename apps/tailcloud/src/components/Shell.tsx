@@ -14,6 +14,7 @@ interface ShellProps {
   title?: string;
   header?: ReactNode;
   actions?: ReactNode;
+  mobile?: boolean;
   children: ReactNode;
 }
 
@@ -29,8 +30,25 @@ export function Shell({
   title,
   header,
   actions,
+  mobile = false,
   children,
 }: ShellProps) {
+  if (mobile) {
+    return (
+      <div className="shell mobile-shell">
+        <div className="main">
+          <header className="header mobile-header">
+            {header ?? <h1 className="header-title">{title}</h1>}
+            {actions ? (
+              <div className="header-actions">{actions}</div>
+            ) : null}
+          </header>
+          <div className="content mobile-content">{children}</div>
+        </div>
+      </div>
+    );
+  }
+
   const hasFolders = folderCount > 0;
   const homeLabel = hasFolders ? "Home" : "Shared folders";
 

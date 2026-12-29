@@ -117,16 +117,19 @@ export interface HostInfo {
   magicDnsName: string;
   online: boolean;
   lastSeen: number | null;
+  pendingNodeId?: string | null;
 }
 
 export interface Bootstrap {
-  startScreen: "welcome" | "home";
+  platform?: "desktop" | "mobile";
+  startScreen: "welcome" | "home" | "devices";
   folders: SharedFolder[];
   settings: Settings;
   tailscaleAvailable: boolean;
   tailscaleState: "connected" | "missing" | "not_running" | "error";
   hostService: HostServiceState;
   hosts: HostInfo[];
+  mobileListenerError?: string | null;
 }
 
 export interface HostServiceStatus {
@@ -175,6 +178,12 @@ export function isCommandError(error: unknown): error is CommandError {
 export const api = {
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
   discoverHosts: () => invoke<HostInfo[]>("discover_hosts"),
+  confirmHostNodeChange: (host: string) =>
+    invoke<HostInfo[]>("confirm_host_node_change", { host }),
+  rejectHostNodeChange: (host: string) =>
+    invoke<HostInfo[]>("reject_host_node_change", { host }),
+  mobileTakeSharedFiles: () =>
+    invoke<string[]>("mobile_take_shared_files"),
   ensureHostService: () => invoke<HostServiceStatus>("ensure_host_service"),
   checkTailscale: () => invoke<TailscaleCheck>("check_tailscale"),
   checkReadiness: () => invoke<Readiness>("check_readiness"),
