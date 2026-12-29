@@ -17,8 +17,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::clock::{iso_from_epoch, Clock};
+use crate::funnel::sync_funnel;
 use crate::hello::{HelloPayload, HELLO_PATH};
-use crate::store::{LinkRequestPolicy, Store, StoredLinkRequest};
+use crate::links::{
+    hash_link_password, notify_if_alerts_enabled, LinkNotifier, LINK_EVENT_CREATED,
+};
+use crate::store::{
+    LinkEvent, LinkRequestPolicy, ShareLink, Store, StoredLinkRequest, KIND_DROP, TARGET_KIND_FILE,
+    TARGET_KIND_FOLDER,
+};
 use crate::tailscale::{TailscaleAdapter, WhoisIdentity};
 
 /// Fixed TailCloud app-service port (never auto-switched).
@@ -182,6 +189,11 @@ pub struct HostServiceConfig {
     pub tailscale: Arc<dyn TailscaleAdapter>,
     pub store: Arc<Mutex<Store>>,
     pub clock: Arc<dyn Clock>,
+    /// Loopback link-server port used to reconcile the Funnel mount when a
+    /// Link Request grants a new live Share Link. `None` in route tests that
+    /// do not exercise Funnel plumbing.
+    pub link_port: Option<u16>,
+    pub notifier: Arc<dyn LinkNotifier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +231,8 @@ struct HostServiceInner {
     tailscale: Arc<dyn TailscaleAdapter>,
     store: Arc<Mutex<Store>>,
     clock: Arc<dyn Clock>,
+    link_port: Option<u16>,
+    notifier: Arc<dyn LinkNotifier>,
 }
 
 /// Handle to a running 47800 Host app service.
@@ -256,6 +270,8 @@ pub fn start_host_service(
         tailscale: config.tailscale,
         store: config.store,
         clock: config.clock,
+        link_port: config.link_port,
+        notifier: config.notifier,
     });
     let router: Router = Router::new()
         .fallback(host_dispatch)
@@ -633,25 +649,95 @@ async fn handle_submit_request(
     let Ok(suffix) = random_token(8) else {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "random_unavailable");
     };
-    let record = StoredLinkRequest {
+    let password_hash = match submission.password.as_deref() {
+        Some(password) if !password.is_empty() => match hash_link_password(password) {
+            Ok(hash) => Some(hash),
+            Err(_) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "password_failed");
+            }
+        },
+        _ => None,
+    };
+    let target_kind = target_kind_for(
+        &store,
+        &submission.shared_folder_id,
+        &submission.target,
+        &submission.kind,
+    );
+    let link = ShareLink {
         id: format!("lr_{suffix}"),
-        shared_folder_id: submission.shared_folder_id,
-        target: submission.target,
-        kind: submission.kind,
-        expiry_days: submission.expiry_days,
-        password_set: submission
-            .password
-            .as_deref()
-            .is_some_and(|password| !password.is_empty()),
-        requested_by: caller.login_name.clone(),
         token,
+        kind: submission.kind.clone(),
+        shared_folder_id: submission.shared_folder_id.clone(),
+        target: submission.target.clone(),
+        target_kind: target_kind.to_string(),
+        label: None,
+        expiry_days: submission.expiry_days,
+        password_hash,
         created_at: now,
         expires_at,
         revoked: false,
+        revoked_at: None,
+        requested_by: Some(caller.login_name.clone()),
     };
-    if store.insert_link_request(&record).is_err() {
+    if store.insert_share_link(&link).is_err() {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     }
+    let created_event = LinkEvent {
+        id: 0,
+        link_id: link.id.clone(),
+        timestamp: now,
+        event: LINK_EVENT_CREATED.to_string(),
+        name: Some(link.target.clone()),
+        size_bytes: None,
+        completed: None,
+        recipient_ip: None,
+        login_name: Some(caller.login_name.clone()),
+    };
+    if store.insert_link_event(&created_event).is_err() {
+        let _ = store.delete_share_link(&link.id);
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    }
+    if let Some(link_port) = state.link_port {
+        if sync_funnel(
+            state.tailscale.as_ref(),
+            &store,
+            state.clock.as_ref(),
+            link_port,
+        )
+        .is_err()
+        {
+            let _ = store.delete_share_link(&link.id);
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "funnel_unavailable");
+        }
+    }
+    let kind_label = if link.kind == KIND_DROP {
+        "Drop"
+    } else {
+        "Download"
+    };
+    notify_if_alerts_enabled(
+        &store,
+        state.notifier.as_ref(),
+        "Link Request granted",
+        &format!(
+            "{} requested a {kind_label} Link for {}.",
+            caller.login_name, link.target
+        ),
+    );
+    let record = StoredLinkRequest {
+        id: link.id.clone(),
+        shared_folder_id: link.shared_folder_id.clone(),
+        target: link.target.clone(),
+        kind: link.kind.clone(),
+        expiry_days: link.expiry_days,
+        password_set: link.password_hash.is_some(),
+        requested_by: caller.login_name.clone(),
+        token: link.token.clone(),
+        created_at: link.created_at,
+        expires_at: link.expires_at,
+        revoked: link.revoked,
+    };
     json_response(
         StatusCode::OK,
         &GrantedResponse {
@@ -659,6 +745,35 @@ async fn handle_submit_request(
             request: request_view(&record, now),
         },
     )
+}
+
+fn target_kind_for(
+    store: &Store,
+    shared_folder_id: &str,
+    target: &str,
+    kind: &str,
+) -> &'static str {
+    if kind == KIND_DROP {
+        return TARGET_KIND_FOLDER;
+    }
+    let Some(folder) = store.shared_folders().ok().and_then(|folders| {
+        folders
+            .into_iter()
+            .find(|folder| folder.share_name == shared_folder_id)
+    }) else {
+        return TARGET_KIND_FILE;
+    };
+    let Ok(root) = std::fs::canonicalize(&folder.path) else {
+        return TARGET_KIND_FILE;
+    };
+    let mut candidate = root.clone();
+    for segment in target.split('/') {
+        candidate.push(segment);
+    }
+    match std::fs::canonicalize(&candidate) {
+        Ok(path) if path.starts_with(&root) && path.is_dir() => TARGET_KIND_FOLDER,
+        _ => TARGET_KIND_FILE,
+    }
 }
 
 fn handle_list_requests(state: &HostServiceInner, caller: &CallerAuth) -> Response {

@@ -32,7 +32,8 @@ use crate::clock::Clock;
 use crate::funnel::{sync_funnel, FunnelError, FunnelStateKind};
 use crate::service::{bind_listeners, BindError, RunningServer};
 use crate::store::{
-    ShareLink, Store, StoreError, KIND_DOWNLOAD, KIND_DROP, TARGET_KIND_FILE, TARGET_KIND_FOLDER,
+    LinkEvent, ShareLink, Store, StoreError, KIND_DOWNLOAD, KIND_DROP, TARGET_KIND_FILE,
+    TARGET_KIND_FOLDER,
 };
 use crate::tailscale::{TailscaleAdapter, TailscaleError, TailscaleStatus};
 
@@ -102,6 +103,62 @@ pub fn quit_warning(links: &dyn ActiveLinks) -> Option<QuitWarning> {
 pub const SHARE_LINK_TOKEN_BYTES: usize = 16;
 pub const SHARE_LINK_TOKEN_LENGTH: usize = 22;
 
+pub const LINK_EVENT_CREATED: &str = "created";
+pub const LINK_EVENT_PASSWORD_SET: &str = "password_set";
+pub const LINK_EVENT_EXPIRY_CHANGED: &str = "expiry_changed";
+pub const LINK_EVENT_REVOKED: &str = "revoked";
+pub const LINK_EVENT_DOWNLOAD: &str = "download";
+pub const LINK_EVENT_UPLOAD: &str = "upload";
+
+/// Desktop alert seam. Implementations show a native notification; tests use
+/// a fake to assert alerts and the `alertsEnabled` switch.
+pub trait LinkNotifier: Send + Sync {
+    fn notify(&self, title: &str, body: &str);
+}
+
+/// The default notifier when no desktop integration is wired (tests, headless).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopNotifier;
+
+impl LinkNotifier for NoopNotifier {
+    fn notify(&self, _title: &str, _body: &str) {}
+}
+
+/// Shows an alert only when the Host Owner's alerts setting is enabled at the
+/// moment of the event, so toggling Settings takes effect immediately.
+pub fn notify_if_alerts_enabled(
+    store: &Store,
+    notifier: &dyn LinkNotifier,
+    title: &str,
+    body: &str,
+) {
+    if store.alerts_enabled().unwrap_or(false) {
+        notifier.notify(title, body);
+    }
+}
+
+fn link_event(
+    link_id: &str,
+    timestamp: i64,
+    event: &str,
+    name: Option<String>,
+    size_bytes: Option<u64>,
+    completed: Option<bool>,
+    recipient_ip: Option<String>,
+) -> LinkEvent {
+    LinkEvent {
+        id: 0,
+        link_id: link_id.to_string(),
+        timestamp,
+        event: event.to_string(),
+        name,
+        size_bytes,
+        completed,
+        recipient_ip,
+        login_name: None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkStatus {
     Active,
@@ -144,6 +201,7 @@ pub enum LinkError {
     LinkNotFound(String),
     TokenGeneration(String),
     PasswordHash(String),
+    InvalidPassword(String),
     Io(io::Error),
 }
 
@@ -167,6 +225,7 @@ impl fmt::Display for LinkError {
             Self::PasswordHash(message) => {
                 write!(f, "could not hash the Share Link password: {message}")
             }
+            Self::InvalidPassword(message) => write!(f, "{message}"),
             Self::Io(err) => write!(f, "{err}"),
         }
     }
@@ -525,8 +584,21 @@ fn create_link_for_kind(
         expires_at,
         revoked: false,
         revoked_at: None,
+        requested_by: None,
     };
     store.insert_share_link(&link)?;
+    if let Err(err) = store.insert_link_event(&link_event(
+        &link.id,
+        now,
+        LINK_EVENT_CREATED,
+        Some(link.target.clone()),
+        None,
+        None,
+        None,
+    )) {
+        let _ = store.delete_share_link(&link.id);
+        return Err(LinkError::Store(err));
+    }
     if let Err(err) = sync_funnel(tailscale, store, clock, link_port) {
         let _ = store.delete_share_link(&link.id);
         return Err(LinkError::Funnel(err));
@@ -535,9 +607,11 @@ fn create_link_for_kind(
 }
 
 /// Sets, changes or removes (`password = None`) a Share Link's password.
-/// Existing password sessions for the link are invalidated.
+/// Existing password sessions for the link are invalidated; the change is
+/// logged as `password_set` without any secret material.
 pub fn set_link_password(
     store: &Store,
+    clock: &dyn Clock,
     id: &str,
     password: Option<&str>,
 ) -> Result<ShareLink, LinkError> {
@@ -551,9 +625,163 @@ pub fn set_link_password(
     if !store.set_share_link_password(id, password_hash.as_deref())? {
         return Err(LinkError::LinkNotFound(id.to_string()));
     }
+    let now = clock.now_epoch_secs();
+    store.insert_link_event(&link_event(
+        id,
+        now,
+        LINK_EVENT_PASSWORD_SET,
+        None,
+        None,
+        None,
+        None,
+    ))?;
     store
         .share_link_by_id(id)?
         .ok_or_else(|| LinkError::LinkNotFound(id.to_string()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryUpdate {
+    Keep,
+    Never,
+    Days(u32),
+}
+
+#[derive(Debug)]
+pub enum PasswordUpdate<'a> {
+    Keep,
+    Remove,
+    Set(&'a str),
+}
+
+pub struct EditLinkRequest<'a> {
+    pub label: Option<&'a str>,
+    pub expiry: ExpiryUpdate,
+    pub password: PasswordUpdate<'a>,
+}
+
+/// Edits a Share Link's label, expiry and password. Revoked stays revoked.
+/// Expiry changes are logged and reconcile the Funnel mount; password changes
+/// are hashed with Argon2id and logged as `password_set` with no secret.
+pub fn edit_link(
+    tailscale: &dyn TailscaleAdapter,
+    store: &Store,
+    clock: &dyn Clock,
+    link_port: u16,
+    id: &str,
+    request: EditLinkRequest<'_>,
+) -> Result<ShareLink, LinkError> {
+    let existing = store
+        .share_link_by_id(id)?
+        .ok_or_else(|| LinkError::LinkNotFound(id.to_string()))?;
+    let now = clock.now_epoch_secs();
+
+    let label = request
+        .label
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string);
+    let (new_expiry_days, new_expires_at) = match request.expiry {
+        ExpiryUpdate::Keep => (existing.expiry_days, existing.expires_at),
+        ExpiryUpdate::Never => (None, None),
+        ExpiryUpdate::Days(days) => {
+            validate_expiry(Some(days))?;
+            (Some(days), Some(now + i64::from(days) * 86_400))
+        }
+    };
+    let expiry_changed =
+        new_expiry_days != existing.expiry_days || new_expires_at != existing.expires_at;
+
+    let (password_change, password_changed) = match request.password {
+        PasswordUpdate::Keep => (None, false),
+        PasswordUpdate::Remove => (Some(None), true),
+        PasswordUpdate::Set(password) => {
+            if password.is_empty() {
+                return Err(LinkError::InvalidPassword(
+                    "Enter a password or choose to keep the current one.".to_string(),
+                ));
+            }
+            (Some(Some(hash_link_password(password)?)), true)
+        }
+    };
+
+    let password_ref = password_change.as_ref().map(|change| change.as_deref());
+    if !store.update_share_link(
+        id,
+        label.as_deref(),
+        new_expiry_days,
+        new_expires_at,
+        password_ref,
+    )? {
+        return Err(LinkError::LinkNotFound(id.to_string()));
+    }
+
+    if expiry_changed {
+        store.insert_link_event(&link_event(
+            id,
+            now,
+            LINK_EVENT_EXPIRY_CHANGED,
+            None,
+            None,
+            None,
+            None,
+        ))?;
+        let _ = sync_funnel(tailscale, store, clock, link_port);
+    }
+    if password_changed {
+        store.insert_link_event(&link_event(
+            id,
+            now,
+            LINK_EVENT_PASSWORD_SET,
+            None,
+            None,
+            None,
+            None,
+        ))?;
+    }
+    store
+        .share_link_by_id(id)?
+        .ok_or_else(|| LinkError::LinkNotFound(id.to_string()))
+}
+
+/// Permanently deletes a Share Link, its password sessions and its activity
+/// log. Deleting an active link reconciles the Funnel mount.
+pub fn delete_link(
+    tailscale: &dyn TailscaleAdapter,
+    store: &Store,
+    clock: &dyn Clock,
+    link_port: u16,
+    id: &str,
+) -> Result<(), LinkError> {
+    let link = store
+        .share_link_by_id(id)?
+        .ok_or_else(|| LinkError::LinkNotFound(id.to_string()))?;
+    let was_active = link_status(&link, clock.now_epoch_secs()) == LinkStatus::Active;
+    if !store.delete_share_link(id)? {
+        return Err(LinkError::LinkNotFound(id.to_string()));
+    }
+    if was_active {
+        let _ = sync_funnel(tailscale, store, clock, link_port);
+    }
+    Ok(())
+}
+
+/// Events for one link, newest first. Available for active, expired and
+/// revoked links until the log is cleared or the link is deleted.
+pub fn link_log(store: &Store, id: &str) -> Result<Vec<LinkEvent>, LinkError> {
+    if store.share_link_by_id(id)?.is_none() {
+        return Err(LinkError::LinkNotFound(id.to_string()));
+    }
+    Ok(store.link_events_for(id)?)
+}
+
+/// Clears one link's activity log; later events are logged normally.
+pub fn clear_link_log(store: &Store, id: &str) -> Result<(), LinkError> {
+    if store.share_link_by_id(id)?.is_none() {
+        return Err(LinkError::LinkNotFound(id.to_string()));
+    }
+    store.clear_link_events(id)?;
+    Ok(())
 }
 
 /// Revokes a Share Link permanently and reconciles the Funnel mount (removing
@@ -567,8 +795,22 @@ pub fn revoke_link(
     id: &str,
 ) -> Result<ShareLink, LinkError> {
     let now = clock.now_epoch_secs();
+    let existing = store
+        .share_link_by_id(id)?
+        .ok_or_else(|| LinkError::LinkNotFound(id.to_string()))?;
     if !store.revoke_share_link(id, now)? {
         return Err(LinkError::LinkNotFound(id.to_string()));
+    }
+    if !existing.revoked {
+        store.insert_link_event(&link_event(
+            id,
+            now,
+            LINK_EVENT_REVOKED,
+            None,
+            None,
+            None,
+            None,
+        ))?;
     }
     let _ = sync_funnel(tailscale, store, clock, link_port);
     store
@@ -704,6 +946,7 @@ pub struct LinkServerConfig {
     pub store: Arc<Mutex<Store>>,
     pub clock: Arc<dyn Clock>,
     pub disk_space: Arc<dyn DiskSpaceReader>,
+    pub notifier: Arc<dyn LinkNotifier>,
 }
 
 #[derive(Debug)]
@@ -812,6 +1055,7 @@ struct LinkServerInner {
     clock: Arc<dyn Clock>,
     auth: Mutex<AuthState>,
     disk_space: Arc<dyn DiskSpaceReader>,
+    notifier: Arc<dyn LinkNotifier>,
     uploads: Arc<Mutex<HashMap<String, usize>>>,
 }
 
@@ -853,6 +1097,7 @@ pub fn start_link_server(
         clock: config.clock,
         auth: Mutex::new(AuthState::default()),
         disk_space: config.disk_space,
+        notifier: config.notifier,
         uploads: Arc::new(Mutex::new(HashMap::new())),
     });
     let router: Router = Router::new()
@@ -1432,7 +1677,7 @@ async fn handle_link_request(
         let RequestBody::Stream(request) = body else {
             return plain_404();
         };
-        return handle_upload(state, request, &link).await;
+        return handle_upload(state, request, &link, &ip).await;
     }
 
     let folder = {
@@ -1561,8 +1806,11 @@ async fn handle_link_request(
                 _ => return plain_404(),
             };
             serve_file(
+                state,
+                &link,
                 &file_path,
                 path.last().map(String::as_str).unwrap_or("download"),
+                &ip,
             )
         }
         LinkRoute::Zip { .. } => {
@@ -1577,7 +1825,7 @@ async fn handle_link_request(
                 .last()
                 .cloned()
                 .unwrap_or_else(|| "download".to_string());
-            serve_zip(&display_name, entries)
+            serve_zip(state, &link, &display_name, entries, &ip)
         }
         LinkRoute::Upload { .. } => plain_404(),
     }
@@ -1845,7 +2093,91 @@ pub fn cleanup_orphaned_upload_parts(store: &Store) -> usize {
         .sum()
 }
 
-async fn handle_upload(state: &LinkServerInner, request: Request, link: &ShareLink) -> Response {
+/// Logs one download/upload transfer when it completes or aborts. Drop
+/// records `completed = false` for an interrupted transfer, so a client
+/// disconnect always leaves an accurate log entry.
+struct TransferLog {
+    store: Arc<Mutex<Store>>,
+    notifier: Arc<dyn LinkNotifier>,
+    clock: Arc<dyn Clock>,
+    link_id: String,
+    event: &'static str,
+    name: String,
+    size_bytes: Option<u64>,
+    recipient_ip: String,
+    finished: bool,
+}
+
+impl TransferLog {
+    fn new(
+        state: &LinkServerInner,
+        link_id: &str,
+        event: &'static str,
+        name: &str,
+        size_bytes: Option<u64>,
+        recipient_ip: &str,
+    ) -> Self {
+        Self {
+            store: state.store.clone(),
+            notifier: state.notifier.clone(),
+            clock: state.clock.clone(),
+            link_id: link_id.to_string(),
+            event,
+            name: name.to_string(),
+            size_bytes,
+            recipient_ip: recipient_ip.to_string(),
+            finished: false,
+        }
+    }
+
+    fn record(&mut self, completed: bool, size_bytes: Option<u64>, alert: Option<(&str, String)>) {
+        if let Some(size) = size_bytes {
+            self.size_bytes = Some(size);
+        }
+        let timestamp = self.clock.now_epoch_secs();
+        if let Ok(store) = self.store.lock() {
+            let event = link_event(
+                &self.link_id,
+                timestamp,
+                self.event,
+                Some(self.name.clone()),
+                self.size_bytes,
+                Some(completed),
+                Some(self.recipient_ip.clone()),
+            );
+            let _ = store.insert_link_event(&event);
+            if completed {
+                if let Some((title, body)) = alert {
+                    notify_if_alerts_enabled(&store, self.notifier.as_ref(), title, &body);
+                }
+            }
+        }
+        self.finished = true;
+    }
+
+    fn complete(mut self, size_bytes: Option<u64>, alert: Option<(&str, String)>) {
+        self.record(true, size_bytes, alert);
+    }
+
+    fn fail(mut self, size_bytes: Option<u64>) {
+        self.record(false, size_bytes, None);
+    }
+}
+
+impl Drop for TransferLog {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.record(false, None, None);
+        }
+    }
+}
+
+async fn handle_upload(
+    state: &LinkServerInner,
+    request: Request,
+    link: &ShareLink,
+    recipient_ip: &str,
+) -> Response {
     let target_dir = {
         let store = match state.store.lock() {
             Ok(store) => store,
@@ -1939,43 +2271,79 @@ async fn handle_upload(state: &LinkServerInner, request: Request, link: &ShareLi
             Ok(name) => name,
             Err(err) => return upload_error_response(err),
         };
+        let log = TransferLog::new(
+            state,
+            &link.id,
+            LINK_EVENT_UPLOAD,
+            &clean_name,
+            Some(0),
+            recipient_ip,
+        );
         let _permit = match acquire_upload_permit(state, &link.id) {
             Ok(permit) => permit,
-            Err(err) => return upload_error_response(err),
+            Err(err) => {
+                log.fail(Some(0));
+                return upload_error_response(err);
+            }
         };
         let space = match state.disk_space.read(&target_dir) {
             Ok(space) => space,
-            Err(_) => return upload_error_response(UploadError::DiskUnavailable),
+            Err(_) => {
+                log.fail(Some(0));
+                return upload_error_response(UploadError::DiskUnavailable);
+            }
         };
         let floor = required_free_floor(space);
         if space.available_bytes < floor {
+            log.fail(Some(0));
             return upload_error_response(UploadError::DiskFull);
         }
         let mut guard = match PartFileGuard::create(&target_dir) {
             Ok(guard) => guard,
-            Err(err) => return upload_error_response(err),
+            Err(err) => {
+                log.fail(Some(0));
+                return upload_error_response(err);
+            }
         };
         loop {
-            match field.chunk().await {
-                Ok(Some(chunk)) => {
-                    let projected = space
-                        .available_bytes
-                        .saturating_sub(guard.size().saturating_add(chunk.len() as u64));
-                    if projected < floor {
-                        return upload_error_response(UploadError::DiskFull);
-                    }
-                    if let Err(err) = guard.write_chunk(&chunk) {
-                        return upload_error_response(err);
-                    }
-                }
+            let chunk = match field.chunk().await {
+                Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
-                Err(_) => return upload_error_response(UploadError::Interrupted),
+                Err(_) => {
+                    let size = guard.size();
+                    log.fail(Some(size));
+                    return upload_error_response(UploadError::Interrupted);
+                }
+            };
+            let projected = space
+                .available_bytes
+                .saturating_sub(guard.size().saturating_add(chunk.len() as u64));
+            if projected < floor {
+                let size = guard.size();
+                log.fail(Some(size));
+                return upload_error_response(UploadError::DiskFull);
+            }
+            if let Err(err) = guard.write_chunk(&chunk) {
+                let size = guard.size();
+                log.fail(Some(size));
+                return upload_error_response(err);
             }
         }
+        let written = guard.size();
         let (stored_as, size) = match guard.finalize(&target_dir, &clean_name) {
             Ok(result) => result,
-            Err(err) => return upload_error_response(err),
+            Err(err) => {
+                log.fail(Some(written));
+                return upload_error_response(err);
+            }
         };
+        log.complete(
+            Some(size),
+            Some((
+                "File uploaded",
+                format!("{} was uploaded to a Drop Link.", clean_name),
+            )),
+        );
         uploaded.push(serde_json::json!({
             "name": clean_name,
             "storedAs": stored_as,
@@ -1993,7 +2361,13 @@ async fn handle_upload(state: &LinkServerInner, request: Request, link: &ShareLi
     json_response(StatusCode::OK, &serde_json::json!({ "files": uploaded }))
 }
 
-fn serve_file(path: &Path, download_name: &str) -> Response {
+fn serve_file(
+    state: &LinkServerInner,
+    link: &ShareLink,
+    path: &Path,
+    download_name: &str,
+    recipient_ip: &str,
+) -> Response {
     let metadata = match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => metadata,
         _ => return plain_404(),
@@ -2002,9 +2376,18 @@ fn serve_file(path: &Path, download_name: &str) -> Response {
         Ok(file) => file,
         Err(_) => return plain_404(),
     };
+    let log = TransferLog::new(
+        state,
+        &link.id,
+        LINK_EVENT_DOWNLOAD,
+        download_name,
+        Some(metadata.len()),
+        recipient_ip,
+    );
     let stream = FileBodyStream {
         file,
         remaining: metadata.len(),
+        log: Some(log),
     };
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = StatusCode::OK;
@@ -2026,7 +2409,22 @@ fn serve_file(path: &Path, download_name: &str) -> Response {
     response
 }
 
-fn serve_zip(folder_name: &str, entries: Vec<ZipSource>) -> Response {
+fn serve_zip(
+    state: &LinkServerInner,
+    link: &ShareLink,
+    folder_name: &str,
+    entries: Vec<ZipSource>,
+    recipient_ip: &str,
+) -> Response {
+    let total_size: u64 = entries.iter().map(|entry| entry.size).sum();
+    let log = TransferLog::new(
+        state,
+        &link.id,
+        LINK_EVENT_DOWNLOAD,
+        folder_name,
+        Some(total_size),
+        recipient_ip,
+    );
     let zip_entries: Vec<ZipEntry> = entries
         .into_iter()
         .map(|source| ZipEntry {
@@ -2045,6 +2443,8 @@ fn serve_zip(folder_name: &str, entries: Vec<ZipSource>) -> Response {
         current_crc: 0,
         current_size: 0,
         offset: 0,
+        alert_name: folder_name.to_string(),
+        log: Some(log),
     };
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = StatusCode::OK;
@@ -2153,6 +2553,22 @@ fn collect_zip_files(root: &Path) -> io::Result<Vec<ZipSource>> {
 struct FileBodyStream {
     file: File,
     remaining: u64,
+    log: Option<TransferLog>,
+}
+
+impl FileBodyStream {
+    fn fail_log(&mut self) {
+        if let Some(log) = self.log.take() {
+            log.fail(None);
+        }
+    }
+
+    fn complete_log(&mut self) {
+        if let Some(log) = self.log.take() {
+            let body = format!("{} was downloaded.", log.name);
+            log.complete(None, Some(("Share Link downloaded", body)));
+        }
+    }
 }
 
 impl Stream for FileBodyStream {
@@ -2161,21 +2577,34 @@ impl Stream for FileBodyStream {
     fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if this.remaining == 0 {
+            this.complete_log();
             return Poll::Ready(None);
         }
         let want = this.remaining.min(64 * 1024) as usize;
         let mut buffer = vec![0u8; want];
         match this.file.read(&mut buffer) {
-            Ok(0) => Poll::Ready(Some(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "file shrank while streaming",
-            )))),
+            Ok(0) => {
+                this.fail_log();
+                Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "file shrank while streaming",
+                ))))
+            }
             Ok(read) => {
                 buffer.truncate(read);
                 this.remaining = this.remaining.saturating_sub(read as u64);
+                if this.remaining == 0 {
+                    // With Content-Length set, hyper stops polling once the
+                    // last byte is read, so complete here rather than waiting
+                    // for a final None poll.
+                    this.complete_log();
+                }
                 Poll::Ready(Some(Ok(Bytes::from(buffer))))
             }
-            Err(err) => Poll::Ready(Some(Err(err))),
+            Err(err) => {
+                this.fail_log();
+                Poll::Ready(Some(Err(err)))
+            }
         }
     }
 }
@@ -2192,6 +2621,7 @@ enum ZipState {
     Header,
     Data,
     Done,
+    Failed,
 }
 
 struct ZipBodyStream {
@@ -2202,6 +2632,19 @@ struct ZipBodyStream {
     current_crc: u32,
     current_size: u32,
     offset: u64,
+    alert_name: String,
+    log: Option<TransferLog>,
+}
+
+impl ZipBodyStream {
+    fn fail(&mut self, err: io::Error) -> Poll<Option<Result<Bytes, io::Error>>> {
+        self.state = ZipState::Failed;
+        self.current_file = None;
+        if let Some(log) = self.log.take() {
+            log.fail(None);
+        }
+        Poll::Ready(Some(Err(err)))
+    }
 }
 
 fn push_u16(buffer: &mut Vec<u8>, value: u16) {
@@ -2314,13 +2757,14 @@ impl Stream for ZipBodyStream {
                     let entries = std::mem::take(&mut this.entries);
                     let cd = match zip_central_directory(&entries, this.offset) {
                         Ok(cd) => cd,
-                        Err(err) => {
-                            this.state = ZipState::Done;
-                            return Poll::Ready(Some(Err(err)));
-                        }
+                        Err(err) => return this.fail(err),
                     };
                     this.state = ZipState::Done;
                     if cd.is_empty() {
+                        if let Some(log) = this.log.take() {
+                            let body = format!("{} was downloaded as a .zip.", this.alert_name);
+                            log.complete(None, Some(("Share Link downloaded", body)));
+                        }
                         return Poll::Ready(None);
                     }
                     return Poll::Ready(Some(Ok(Bytes::from(cd))));
@@ -2329,7 +2773,8 @@ impl Stream for ZipBodyStream {
                 entry.offset = this.offset;
                 let header = zip_local_header(&entry.name);
                 this.offset += header.len() as u64;
-                match File::open(&entry.path) {
+                let open = File::open(&entry.path);
+                match open {
                     Ok(file) => {
                         this.current_file = Some(file);
                         this.current_crc = 0;
@@ -2337,19 +2782,16 @@ impl Stream for ZipBodyStream {
                         this.state = ZipState::Data;
                         Poll::Ready(Some(Ok(Bytes::from(header))))
                     }
-                    Err(err) => {
-                        this.state = ZipState::Done;
-                        Poll::Ready(Some(Err(err)))
-                    }
+                    Err(err) => this.fail(err),
                 }
             }
             ZipState::Data => {
                 let Some(file) = this.current_file.as_mut() else {
-                    this.state = ZipState::Done;
-                    return Poll::Ready(Some(Err(io::Error::other("missing zip file"))));
+                    return this.fail(io::Error::other("missing zip file"));
                 };
                 let mut buffer = [0u8; 64 * 1024];
-                match file.read(&mut buffer) {
+                let read = file.read(&mut buffer);
+                match read {
                     Ok(0) => {
                         let crc = this.current_crc;
                         let size = this.current_size;
@@ -2365,24 +2807,27 @@ impl Stream for ZipBodyStream {
                     Ok(read) => {
                         let chunk = &buffer[..read];
                         if this.current_size.checked_add(read as u32).is_none() {
-                            this.state = ZipState::Done;
-                            return Poll::Ready(Some(Err(io::Error::new(
+                            return this.fail(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "file grew beyond zip limits",
-                            ))));
+                            ));
                         }
                         this.current_crc = crc32_update(this.current_crc, chunk);
                         this.current_size += read as u32;
                         this.offset += read as u64;
                         Poll::Ready(Some(Ok(Bytes::from(chunk.to_vec()))))
                     }
-                    Err(err) => {
-                        this.state = ZipState::Done;
-                        Poll::Ready(Some(Err(err)))
-                    }
+                    Err(err) => this.fail(err),
                 }
             }
-            ZipState::Done => Poll::Ready(None),
+            ZipState::Done => {
+                if let Some(log) = this.log.take() {
+                    let body = format!("{} was downloaded as a .zip.", this.alert_name);
+                    log.complete(None, Some(("Share Link downloaded", body)));
+                }
+                Poll::Ready(None)
+            }
+            ZipState::Failed => Poll::Ready(None),
         }
     }
 }

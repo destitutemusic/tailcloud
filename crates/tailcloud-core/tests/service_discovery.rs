@@ -14,14 +14,19 @@ use tailcloud_core::discovery::{
 };
 use tailcloud_core::hello::{HelloPayload, APP_ID, HELLO_PATH, HELLO_PROTOCOL_VERSION, ROLE_HOST};
 use tailcloud_core::host::{attach_folder, remove_folder};
+use tailcloud_core::links::{
+    delete_link, edit_link, link_log, recipient_url, remembered_funnel_hostname,
+    remembered_funnel_port, revoke_link, start_link_server, EditLinkRequest, ExpiryUpdate,
+    LinkNotifier, LinkServerConfig, NoopNotifier, PasswordUpdate, SystemDiskSpace,
+};
 use tailcloud_core::service::{
     start_host_service, HostServiceConfig, HostServiceStartError, MobileListener,
     MobileListenerConfig,
 };
 use tailcloud_core::store::{LinkRequestPolicy, SharedFolder, Store};
 use tailcloud_core::tailscale::{
-    parse_status_json, parse_whois_json, DriveShare, PeerInfo, TailscaleAdapter, TailscaleError,
-    TailscaleStatus, UserProfile, WhoisIdentity,
+    parse_status_json, parse_whois_json, DriveShare, PeerInfo, ServeConfigSnapshot,
+    TailscaleAdapter, TailscaleError, TailscaleStatus, UserProfile, WhoisIdentity,
 };
 
 // ---- fake Tailscale adapter -------------------------------------------------------------------
@@ -36,6 +41,7 @@ struct FakeInner {
     whois_by_ip: Mutex<HashMap<String, Result<WhoisIdentity, TailscaleError>>>,
     shares: Mutex<Vec<DriveShare>>,
     calls: Mutex<Vec<String>>,
+    serve_config: Mutex<Value>,
 }
 
 impl FakeTailscale {
@@ -46,8 +52,13 @@ impl FakeTailscale {
                 whois_by_ip: Mutex::new(HashMap::new()),
                 shares: Mutex::new(Vec::new()),
                 calls: Mutex::new(Vec::new()),
+                serve_config: Mutex::new(json!({})),
             }),
         }
+    }
+
+    fn serve_config(&self) -> Value {
+        self.inner.serve_config.lock().unwrap().clone()
     }
 
     fn set_status(&self, status: Result<TailscaleStatus, TailscaleError>) {
@@ -135,6 +146,47 @@ impl TailscaleAdapter for FakeTailscale {
             .cloned()
             .unwrap_or_else(|| Err(TailscaleError::WhoIsNoUser(addr.to_string())))
     }
+
+    fn get_serve_config(&self) -> Result<ServeConfigSnapshot, TailscaleError> {
+        Ok(ServeConfigSnapshot {
+            config: self.inner.serve_config.lock().unwrap().clone(),
+            etag: Some("etag-1".to_string()),
+        })
+    }
+
+    fn set_serve_config(
+        &self,
+        config: &Value,
+        if_match: Option<&str>,
+    ) -> Result<(), TailscaleError> {
+        if if_match != Some("etag-1") {
+            return Err(TailscaleError::PreconditionFailed(
+                "If-Match mismatch".into(),
+            ));
+        }
+        *self.inner.serve_config.lock().unwrap() = config.clone();
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeNotifier {
+    alerts: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl FakeNotifier {
+    fn alerts(&self) -> Vec<(String, String)> {
+        self.alerts.lock().unwrap().clone()
+    }
+}
+
+impl LinkNotifier for FakeNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        self.alerts
+            .lock()
+            .unwrap()
+            .push((title.to_string(), body.to_string()));
+    }
 }
 
 fn user(id: &str, login: &str, display: &str) -> UserProfile {
@@ -165,6 +217,16 @@ fn base_status() -> TailscaleStatus {
         peers: Vec::new(),
         users,
     }
+}
+
+fn status_with_funnel() -> TailscaleStatus {
+    let mut status = base_status();
+    status.cap_map.insert("funnel".to_string(), Value::Null);
+    status.cap_map.insert(
+        "https://tailscale.com/cap/funnel-ports?ports=443,8443,10000".to_string(),
+        Value::Null,
+    );
+    status
 }
 
 fn peer(id: &str, name: &str, ip: &str, online: bool, user_id: &str) -> PeerInfo {
@@ -409,6 +471,8 @@ fn host_service(
         tailscale: Arc::new(fake.clone()),
         store,
         clock,
+        link_port: None,
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = service.local_addrs()[0];
@@ -988,6 +1052,249 @@ fn link_request_routes_use_real_shared_folder_id_and_enforce_policy_and_ownershi
     drop(service);
 }
 
+#[test]
+fn granted_link_request_is_a_unified_live_link_managed_by_the_host_and_alerts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(
+        Store::open(&dir.path().join("app.tailcloud").join("store.sqlite3")).unwrap(),
+    ));
+    let folder_path = dir.path().join("Documents");
+    std::fs::create_dir_all(folder_path.join("inbox")).unwrap();
+    std::fs::write(folder_path.join("report.pdf"), b"%PDF-1.4 report").unwrap();
+    {
+        let guard = store.lock().unwrap();
+        guard
+            .insert_shared_folder(&SharedFolder {
+                share_name: "documents".to_string(),
+                name: "Documents".to_string(),
+                path: folder_path.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        guard
+            .set_link_request_policy(&LinkRequestPolicy {
+                shared_folder_id: "documents".to_string(),
+                requests_enabled: true,
+                allowed_kinds: vec!["download".into(), "drop".into()],
+                max_expiry_days: Some(7),
+                password_required: false,
+            })
+            .unwrap();
+    }
+
+    let fake = FakeTailscale::new(Ok(status_with_funnel()));
+    fake.set_whois_loopback(Ok(member("alice@example.com", "1")));
+    let clock = Arc::new(FixedClock::new(1_700_000_000));
+    let notifier = FakeNotifier::default();
+    let link_server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: Arc::new(SystemDiskSpace),
+        notifier: Arc::new(notifier.clone()),
+    })
+    .unwrap();
+    let link_port = link_server.local_addr().port();
+    let (service, addr) = {
+        let service = start_host_service(HostServiceConfig {
+            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            hello: HelloPayload::for_host("host1", "n-host", "host1.tail123.ts.net"),
+            tailscale: Arc::new(fake.clone()),
+            store: store.clone(),
+            clock: clock.clone(),
+            link_port: Some(link_port),
+            notifier: Arc::new(notifier.clone()),
+        })
+        .unwrap();
+        let addr = service.local_addrs()[0];
+        (service, addr)
+    };
+    let base = format!("http://{addr}/tailcloud/v1/link-requests");
+
+    // Auto-granted download request creates a real Share Link and mounts Funnel.
+    let (status, body) = http_post_json(
+        &base,
+        &json!({
+            "sharedFolderId": "documents",
+            "target": "report.pdf",
+            "kind": "download",
+            "expiryDays": 7
+        }),
+    );
+    assert_eq!(status, 200, "{body}");
+    let granted: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(granted["granted"], true);
+    let first_id = granted["request"]["id"].as_str().unwrap().to_string();
+    let first_token = granted["request"]["shareLink"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        granted["request"]["shareLink"]["path"],
+        format!("/s/{first_token}")
+    );
+    assert_eq!(granted["request"]["requestedBy"], "alice@example.com");
+    assert_eq!(granted["request"]["passwordSet"], false);
+
+    let config = fake.serve_config();
+    let expected_proxy = format!("http://127.0.0.1:{link_port}");
+    assert_eq!(
+        config["Web"]["host1.tail123.ts.net:443"]["Handlers"]["/"]["Proxy"].as_str(),
+        Some(expected_proxy.as_str())
+    );
+    assert_eq!(
+        config["AllowFunnel"]["host1.tail123.ts.net:443"],
+        json!(true)
+    );
+    let host = remembered_funnel_hostname(&store.lock().unwrap()).unwrap();
+    let port = remembered_funnel_port(&store.lock().unwrap()).unwrap();
+    assert_eq!(
+        recipient_url(&host, port, &first_token),
+        format!("https://host1.tail123.ts.net/s/{first_token}")
+    );
+
+    // Copy URL is served by the loopback link server and is a first-class
+    // Share Link with the caller's LoginName in the created log entry.
+    let (status, page) = http_get(&format!("http://127.0.0.1:{link_port}/s/{first_token}"));
+    assert_eq!(status, 200);
+    assert!(page.contains("report.pdf"));
+    {
+        let guard = store.lock().unwrap();
+        let links = guard.share_links_for("documents").unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].id, first_id);
+        assert_eq!(links[0].target_kind, "file");
+        assert_eq!(links[0].requested_by.as_deref(), Some("alice@example.com"));
+        let events = link_log(&guard, &first_id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "created");
+        assert_eq!(events[0].name.as_deref(), Some("report.pdf"));
+        assert_eq!(events[0].login_name.as_deref(), Some("alice@example.com"));
+    }
+    let alerts = notifier.alerts();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].0, "Link Request granted");
+    assert!(alerts[0].1.contains("alice@example.com"));
+    assert!(alerts[0].1.contains("report.pdf"));
+
+    // Host Edit changes label and sets an Argon2id password that the link
+    // server's existing password gate enforces.
+    {
+        let guard = store.lock().unwrap();
+        let edited = edit_link(
+            &fake,
+            &guard,
+            clock.as_ref(),
+            link_port,
+            &first_id,
+            EditLinkRequest {
+                label: Some("Client report"),
+                expiry: ExpiryUpdate::Keep,
+                password: PasswordUpdate::Set("edited pass"),
+            },
+        )
+        .unwrap();
+        assert_eq!(edited.label.as_deref(), Some("Client report"));
+        let hash = edited.password_hash.clone().unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(!hash.contains("edited pass"));
+    }
+    let (status, prompt) = http_get(&format!("http://127.0.0.1:{link_port}/s/{first_token}"));
+    assert_eq!(status, 200);
+    assert!(prompt.contains("Enter the password"));
+
+    // Alerts off silences the grant notification; a submitted password is
+    // hashed with Argon2id and enforced, and a drop grant lands in the unified
+    // store with folder target kind.
+    store.lock().unwrap().set_alerts_enabled(false).unwrap();
+    let alerts_before = notifier.alerts().len();
+    let (status, body) = http_post_json(
+        &base,
+        &json!({
+            "sharedFolderId": "documents",
+            "target": "inbox",
+            "kind": "drop",
+            "expiryDays": 7,
+            "password": "client-pass"
+        }),
+    );
+    assert_eq!(status, 200, "{body}");
+    let granted: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(granted["granted"], true);
+    assert_eq!(granted["request"]["passwordSet"], true);
+    let second_id = granted["request"]["id"].as_str().unwrap().to_string();
+    let second_token = granted["request"]["shareLink"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(notifier.alerts().len(), alerts_before);
+    {
+        let guard = store.lock().unwrap();
+        let links = guard.share_links_for("documents").unwrap();
+        assert_eq!(links.len(), 2);
+        let second = links.iter().find(|link| link.id == second_id).unwrap();
+        assert_eq!(second.kind, "drop");
+        assert_eq!(second.target_kind, "folder");
+        assert_eq!(second.requested_by.as_deref(), Some("alice@example.com"));
+        let hash = second.password_hash.clone().unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(!hash.contains("client-pass"));
+        let events = link_log(&guard, &second_id).unwrap();
+        assert_eq!(events[0].event, "created");
+        assert_eq!(events[0].login_name.as_deref(), Some("alice@example.com"));
+    }
+    let (status, prompt) = http_get(&format!("http://127.0.0.1:{link_port}/s/{second_token}"));
+    assert_eq!(status, 200);
+    assert!(prompt.contains("Enter the password"));
+
+    // Host Revoke stops the granted URL immediately and is reflected back in
+    // the Client's own request list.
+    revoke_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        link_port,
+        &first_id,
+    )
+    .unwrap();
+    let (status, gone) = http_get(&format!("http://127.0.0.1:{link_port}/s/{first_token}"));
+    assert_eq!(status, 404);
+    assert!(gone.contains("This link is no longer available."));
+    let (_, list_body) = http_get(&base);
+    let list: Value = serde_json::from_str(&list_body).unwrap();
+    let requests = list["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["id"], second_id);
+    assert_eq!(requests[1]["id"], first_id);
+    assert_eq!(requests[1]["status"], "revoked");
+    assert_eq!(requests[0]["status"], "active");
+
+    // Host Delete removes the link, its log and stops its URL immediately.
+    delete_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        link_port,
+        &second_id,
+    )
+    .unwrap();
+    let (status, gone) = http_get(&format!("http://127.0.0.1:{link_port}/s/{second_token}"));
+    assert_eq!(status, 404);
+    assert!(gone.contains("This link is no longer available."));
+    {
+        let guard = store.lock().unwrap();
+        assert!(guard.share_link_by_id(&second_id).unwrap().is_none());
+        assert!(guard.link_events_for(&second_id).unwrap().is_empty());
+    }
+    let (_, list_body) = http_get(&base);
+    let list: Value = serde_json::from_str(&list_body).unwrap();
+    let requests = list["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["id"], first_id);
+
+    service.shutdown();
+    link_server.shutdown();
+}
+
 // ---- port busy seam ---------------------------------------------------------------------------
 
 #[test]
@@ -1004,6 +1311,8 @@ fn host_service_start_reports_port_in_use_and_recovers() {
         tailscale: Arc::new(fake.clone()),
         store: store.clone(),
         clock: clock.clone(),
+        link_port: None,
+        notifier: Arc::new(NoopNotifier),
     });
     assert!(matches!(result, Err(HostServiceStartError::PortInUse(found)) if found == addr));
 
@@ -1014,6 +1323,8 @@ fn host_service_start_reports_port_in_use_and_recovers() {
         tailscale: Arc::new(fake),
         store,
         clock,
+        link_port: None,
+        notifier: Arc::new(NoopNotifier),
     });
     assert!(service.is_ok());
     let service = service.unwrap();

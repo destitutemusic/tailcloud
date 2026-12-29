@@ -31,7 +31,31 @@ export interface ShareLink {
   passwordSet: boolean;
   status: LinkStatus;
   url: string;
+  requestedBy: string | null;
+  lastActivityAt: number | null;
 }
+
+export interface LinkEvent {
+  id: number;
+  linkId: string;
+  timestamp: number;
+  event: string;
+  name: string | null;
+  sizeBytes: number | null;
+  completed: boolean | null;
+  recipientIp: string | null;
+  loginName: string | null;
+}
+
+export interface LinkRequestPolicy {
+  sharedFolderId: string;
+  requestsEnabled: boolean;
+  allowedKinds: string[];
+  maxExpiryDays: number | null;
+  passwordRequired: boolean;
+}
+
+export type LinkPasswordAction = "keep" | "set" | "remove";
 
 export type FunnelState = "ready" | "approval_required" | "ports_taken";
 
@@ -209,9 +233,47 @@ export const api = {
     }),
   listShareLinks: (sharedFolderId: string) =>
     invoke<ShareLink[]>("list_share_links", { sharedFolderId }),
+  editShareLink: (
+    id: string,
+    label: string | null,
+    expiryDays: number | null,
+    updateExpiry: boolean,
+    passwordAction: LinkPasswordAction,
+    password: string | null,
+  ) =>
+    invoke<ShareLink>("edit_share_link", {
+      id,
+      label,
+      expiryDays,
+      updateExpiry,
+      passwordAction,
+      password,
+    }),
   revokeShareLink: (id: string) =>
     invoke<ShareLink>("revoke_share_link", { id }),
+  deleteShareLink: (id: string) =>
+    invoke<void>("delete_share_link", { id }),
   setShareLinkPassword: (id: string, password: string | null) =>
     invoke<ShareLink>("set_share_link_password", { id, password }),
+  listLinkEvents: (id: string) =>
+    invoke<LinkEvent[]>("list_link_events", { id }),
+  clearLinkEvents: (id: string) =>
+    invoke<void>("clear_link_events", { id }),
+  getLinkRequestPolicy: (sharedFolderId: string) =>
+    invoke<LinkRequestPolicy>("get_link_request_policy", { sharedFolderId }),
+  setLinkRequestPolicy: (
+    sharedFolderId: string,
+    requestsEnabled: boolean,
+    allowedKinds: string[],
+    maxExpiryDays: number | null,
+    passwordRequired: boolean,
+  ) =>
+    invoke<LinkRequestPolicy>("set_link_request_policy", {
+      sharedFolderId,
+      requestsEnabled,
+      allowedKinds,
+      maxExpiryDays,
+      passwordRequired,
+    }),
   getFunnelStatus: () => invoke<FunnelStatus>("get_funnel_status"),
 };

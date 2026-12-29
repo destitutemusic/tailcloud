@@ -1,5 +1,7 @@
 import type { FileEntry, ShareLink, SharedFolder } from "../lib/bridge";
+import { liveLinkStatus } from "../lib/links";
 import { FileTable } from "./FileTable";
+import { LinkRequestSettings } from "./LinkRequestSettings";
 import { LinksTab } from "./LinksTab";
 
 interface HostFolderScreenProps {
@@ -11,13 +13,16 @@ interface HostFolderScreenProps {
   links: ShareLink[];
   linksLoading: boolean;
   linksError: string | null;
+  nowSeconds: number;
   onTabChange: (tab: "contents" | "links") => void;
   onRetry: () => void;
   onRetryLinks: () => void;
   onShare: (entry: FileEntry) => void;
   onCopyLink: (url: string) => Promise<void> | void;
-  onPasswordLink: (link: ShareLink) => void;
+  onEditLink: (link: ShareLink) => void;
+  onLogLink: (link: ShareLink) => void;
   onRevokeLink: (link: ShareLink) => void;
+  onDeleteLink: (link: ShareLink) => void;
   onGoToContents: () => void;
 }
 
@@ -30,16 +35,21 @@ export function HostFolderScreen({
   links,
   linksLoading,
   linksError,
+  nowSeconds,
   onTabChange,
   onRetry,
   onRetryLinks,
   onShare,
   onCopyLink,
-  onPasswordLink,
+  onEditLink,
+  onLogLink,
   onRevokeLink,
+  onDeleteLink,
   onGoToContents,
 }: HostFolderScreenProps) {
-  const activeLinkCount = links.filter((link) => link.status === "active").length;
+  const activeLinkCount = links.filter(
+    (link) => liveLinkStatus(link, nowSeconds) === "active",
+  ).length;
 
   return (
     <>
@@ -78,16 +88,25 @@ export function HostFolderScreen({
       </div>
 
       {tab === "links" ? (
-        <LinksTab
-          links={links}
-          loading={linksLoading}
-          error={linksError}
-          onRetry={onRetryLinks}
-          onCopy={onCopyLink}
-          onPassword={onPasswordLink}
-          onRevoke={onRevokeLink}
-          onGoToContents={onGoToContents}
-        />
+        <>
+          <LinksTab
+            links={links}
+            nowSeconds={nowSeconds}
+            loading={linksLoading}
+            error={linksError}
+            onRetry={onRetryLinks}
+            onCopy={onCopyLink}
+            onEdit={onEditLink}
+            onLog={onLogLink}
+            onRevoke={onRevokeLink}
+            onDelete={onDeleteLink}
+            onGoToContents={onGoToContents}
+          />
+          <LinkRequestSettings
+            key={folder.sharedFolderId}
+            sharedFolderId={folder.sharedFolderId}
+          />
+        </>
       ) : (
         <>
           <p className="note-line" style={{ marginBottom: 14 }}>
