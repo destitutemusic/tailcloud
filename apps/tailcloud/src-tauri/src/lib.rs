@@ -33,6 +33,10 @@ use tailcloud_core::host::{
     attach_folder as core_attach_folder, list_local_folder, remove_folder as core_remove_folder,
     shared_folder_availability, LocalEntry,
 };
+use tailcloud_core::link_client::{
+    ClientLinkRequest, LinkRequestClient, LinkRequestClientConfig, LinkRequestClientError,
+    LinkRequestResult, LinkRequestSubmission, DEFAULT_LINK_REQUEST_TIMEOUT,
+};
 use tailcloud_core::links::{
     clear_link_log, create_download_link, create_drop_link as core_create_drop_link, delete_link,
     edit_link, link_log, link_status, quit_warning, recipient_url, reconcile_funnel_at_startup,
@@ -472,6 +476,34 @@ fn taildrive_config_from_env() -> TaildriveConfig {
         }
     }
     config
+}
+
+fn map_link_request_error(err: LinkRequestClientError) -> CommandError {
+    match err {
+        LinkRequestClientError::Forbidden => CommandError::new(
+            "forbidden",
+            "Only members of this Tailnet can request links from this Host.",
+        ),
+        LinkRequestClientError::NotFound => CommandError::new(
+            "not_found",
+            "This Shared Folder is unavailable for Link Requests.",
+        ),
+        LinkRequestClientError::InvalidRequest(message) => {
+            CommandError::new("invalid_request", message)
+        }
+        LinkRequestClientError::HostOffline(_) => CommandError::new(
+            "host_offline",
+            "The Host is offline. Link Requests need TailCloud and Tailscale running on the Host.",
+        ),
+        LinkRequestClientError::HostError(message) => CommandError::new(
+            "host_error",
+            format!("The Host couldn't complete the Link Request ({message})."),
+        ),
+        LinkRequestClientError::InvalidResponse(message) => CommandError::new(
+            "invalid_response",
+            format!("The Host sent an unexpected response ({message})."),
+        ),
+    }
 }
 
 fn map_taildrive_error(err: TaildriveError) -> CommandError {
@@ -1315,6 +1347,49 @@ fn client_list_folder(
     Ok(entries.into_iter().map(FileEntryDto::from).collect())
 }
 
+fn link_request_client(host: &str) -> Result<LinkRequestClient, CommandError> {
+    let config = LinkRequestClientConfig::for_host(host, DEFAULT_LINK_REQUEST_TIMEOUT)
+        .map_err(map_link_request_error)?;
+    Ok(LinkRequestClient::new(config))
+}
+
+#[tauri::command]
+fn client_get_link_request_policy(
+    host: String,
+    shared_folder_id: String,
+) -> Result<LinkRequestPolicy, CommandError> {
+    link_request_client(&host)?
+        .get_policy(&shared_folder_id)
+        .map_err(map_link_request_error)
+}
+
+#[tauri::command]
+fn client_submit_link_request(
+    host: String,
+    shared_folder_id: String,
+    target: String,
+    kind: String,
+    expiry_days: Option<u32>,
+    password: Option<String>,
+) -> Result<LinkRequestResult, CommandError> {
+    link_request_client(&host)?
+        .submit(&LinkRequestSubmission {
+            shared_folder_id,
+            target,
+            kind,
+            expiry_days,
+            password,
+        })
+        .map_err(map_link_request_error)
+}
+
+#[tauri::command]
+fn client_list_link_requests(host: String) -> Result<Vec<ClientLinkRequest>, CommandError> {
+    link_request_client(&host)?
+        .list_requests()
+        .map_err(map_link_request_error)
+}
+
 #[tauri::command]
 fn client_download_file(
     host: String,
@@ -1638,6 +1713,9 @@ pub fn run() {
             get_funnel_status,
             client_list_shares,
             client_list_folder,
+            client_get_link_request_policy,
+            client_submit_link_request,
+            client_list_link_requests,
             client_download_file,
             pick_upload_files,
             client_upload_file,

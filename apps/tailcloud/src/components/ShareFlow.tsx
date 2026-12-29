@@ -243,8 +243,8 @@ export function ShareFlow({
           </button>
         </div>
         <p className="note-line" style={{ marginTop: 12 }}>
-          Request a link is available to Clients when the Host Owner enables
-          Link Requests (Later · #27).
+          Request a link is available to Clients in TailCloud when the Host
+          Owner enables Link Requests for a Shared Folder.
         </p>
         {checkingFunnel ? (
           <div className="status-line" role="status">
