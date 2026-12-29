@@ -1992,6 +1992,66 @@ describe("Download Links: Share sheet, Links tab and Funnel step (#23)", () => {
     });
   });
 
+  it("shows a clear unsupported-platform message instead of the generic creation failure", async () => {
+    const user = userEvent.setup();
+    const choice = await openShareChoice(user, {
+      get_funnel_status: () => funnelReady(),
+      create_share_link: () => {
+        throw {
+          code: "unsupported_platform",
+          message: "Public Share Links aren't supported on this platform.",
+        };
+      },
+    });
+    await user.click(
+      within(choice).getByRole("button", { name: "Download Link" }),
+    );
+    const form = await screen.findByRole("dialog");
+    await user.click(within(form).getByRole("button", { name: "Create link" }));
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Public links aren't supported on this platform",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "TailCloud can create public Share Links only on Windows, macOS and Linux Hosts with Tailscale ServeConfig support.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Couldn't create the Share Link"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("shows the unsupported-platform message when Funnel status is unsupported", async () => {
+    const user = userEvent.setup();
+    const choice = await openShareChoice(user, {
+      get_funnel_status: () => {
+        throw {
+          code: "unsupported_platform",
+          message: "Public Share Links aren't supported on this platform.",
+        };
+      },
+    });
+    await user.click(
+      within(choice).getByRole("button", { name: "Download Link" }),
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Public links aren't supported on this platform",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Couldn't create the Share Link"),
+    ).not.toBeInTheDocument();
+  });
+
   it("shows the guided Funnel approval step, checks, reports failure and proceeds when ready", async () => {
     const user = userEvent.setup();
     const approval: FunnelStatus = {
