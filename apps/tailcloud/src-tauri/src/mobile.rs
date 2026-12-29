@@ -472,7 +472,8 @@ fn client_upload_file(
     state
         .taildrive
         .upload_file(&tailnet, &machine, &share, &path, local)
-        .map_err(map_taildrive_error)
+        .map_err(map_taildrive_error)?;
+    Ok(())
 }
 
 #[tauri::command]
