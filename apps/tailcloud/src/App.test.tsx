@@ -2362,3 +2362,124 @@ describe("Link protection: Share sheet password and Links tab password dialog (#
     );
   });
 });
+
+describe("Drop Links and uploads Host surface (#25)", () => {
+  async function openInboxShareChoice(
+    user: ReturnType<typeof userEvent.setup>,
+    handlers: Record<string, Handler>,
+  ) {
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [folder()],
+          tailscaleAvailable: true,
+          hostService: "running",
+        }),
+      list_host_folder: () => [
+        fileEntry({
+          name: "Inbox",
+          isDir: true,
+          size: null,
+          modified: "28 Dec, 09:14",
+        }),
+        fileEntry({ name: "notes.md" }),
+      ],
+      list_share_links: () => [],
+      ...handlers,
+    });
+    render(<App />);
+    const card = await screen.findByRole("article", { name: "Documents" });
+    await user.click(within(card).getByRole("button", { name: "Open" }));
+    await screen.findByRole("heading", { level: 1, name: "Documents" });
+    await screen.findByText("Inbox");
+    const row = screen.getByText("Inbox").closest("tr") as HTMLElement;
+    await user.click(within(row).getByRole("button", { name: "Share" }));
+    return screen.findByRole("dialog");
+  }
+
+  it("enables Drop Link for a folder, creates it with password and warning, and labels untrusted uploads", async () => {
+    const user = userEvent.setup();
+    const dropLink = shareLink({
+      id: "drop-1",
+      kind: "drop",
+      label: "Send me files",
+      target: "Inbox",
+      targetKind: "folder",
+      passwordSet: true,
+      url: "https://host.example.ts.net:10000/s/drop-token",
+    });
+    let linksResponse: ShareLink[] = [];
+    const choice = await openInboxShareChoice(user, {
+      get_funnel_status: () => funnelReady(),
+      list_share_links: () => linksResponse,
+      create_drop_link: () => {
+        linksResponse = [dropLink];
+        return dropLink;
+      },
+    });
+    const dropButton = within(choice).getByRole("button", { name: "Drop Link" });
+    expect(dropButton).toBeEnabled();
+    expect(
+      within(choice).getByRole("button", { name: "Download Link" }),
+    ).toBeEnabled();
+    await user.click(dropButton);
+
+    const form = await screen.findByRole("dialog");
+    expect(
+      within(form).getByRole("heading", { name: "Create a Drop Link" }),
+    ).toBeInTheDocument();
+    expect(
+      within(form).getByText("Target: Inbox/ · Documents"),
+    ).toBeInTheDocument();
+    expect(
+      within(form).getByText(
+        "Recipients can upload files into Inbox. They cannot see what is already in the folder. Uploads are untrusted — no antivirus scanning in v1.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(form).getByLabelText("Label (optional)")).toHaveAttribute(
+      "placeholder",
+      "e.g. Drop files here",
+    );
+    expect(within(form).getByRole("radio", { name: "7 days" })).toBeChecked();
+    expect(within(form).getByLabelText("Password (optional)")).toHaveAttribute(
+      "type",
+      "password",
+    );
+    expect(
+      within(form).getByText("This link only works while this Host is online."),
+    ).toBeInTheDocument();
+    expect(within(form).queryByRole("button", { name: "Log" })).not.toBeInTheDocument();
+    expect(within(form).queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+
+    await user.type(within(form).getByLabelText("Label (optional)"), "Send me files");
+    await user.type(within(form).getByLabelText("Password (optional)"), "upload-pass");
+    await user.click(within(form).getByRole("button", { name: "Create link" }));
+
+    expect(
+      await screen.findByRole("heading", { name: "Share Link created" }),
+    ).toBeInTheDocument();
+    expect(callsTo("create_drop_link").at(-1)?.[1]).toEqual({
+      sharedFolderId: "documents",
+      target: "Inbox",
+      label: "Send me files",
+      expiryDays: 7,
+      password: "upload-pass",
+    });
+    expect(callsTo("create_share_link")).toHaveLength(0);
+    expect(
+      screen.getByText("Untrusted uploads — no antivirus scanning in v1."),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: /Links/ }));
+    expect(await screen.findByText("Send me files")).toBeInTheDocument();
+    const table = screen.getByRole("table");
+    expect(within(table).getByText("Drop")).toBeInTheDocument();
+    expect(within(table).getByText("Inbox/")).toBeInTheDocument();
+    expect(within(table).getByText("Untrusted uploads")).toBeInTheDocument();
+    expect(within(table).getByText("Password protected")).toBeInTheDocument();
+    expect(within(table).queryByText("Download")).not.toBeInTheDocument();
+  });
+});

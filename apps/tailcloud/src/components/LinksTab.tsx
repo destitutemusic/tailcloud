@@ -179,6 +179,9 @@ export function LinksTab({
                   {link.passwordSet ? (
                     <div className="r-sub">Password protected</div>
                   ) : null}
+                  {link.kind === "drop" ? (
+                    <div className="r-sub">Untrusted uploads</div>
+                  ) : null}
                 </td>
                 <td>{permissionLabel(link.kind)}</td>
                 <td className="num">{formatLinkExpiry(link)}</td>

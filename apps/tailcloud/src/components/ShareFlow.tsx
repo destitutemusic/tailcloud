@@ -42,6 +42,7 @@ export function ShareFlow({
   onOpenLinks,
 }: ShareFlowProps) {
   const [step, setStep] = useState<ShareStep>("choice");
+  const [kind, setKind] = useState<"download" | "drop">("download");
   const [label, setLabel] = useState("");
   const [password, setPassword] = useState("");
   const [expiryDays, setExpiryDays] = useState<number | null>(7);
@@ -123,7 +124,8 @@ export function ShareFlow({
   const submitCreate = async () => {
     setStep("creating");
     try {
-      const created = await api.createShareLink(
+      const create = kind === "drop" ? api.createDropLink : api.createShareLink;
+      const created = await create(
         folder.sharedFolderId,
         entry.name,
         label.trim() ? label.trim() : null,
@@ -174,6 +176,8 @@ export function ShareFlow({
     copyTimerRef.current = window.setTimeout(() => setCopied(false), 1200);
   };
 
+  const isDrop = kind === "drop";
+
   if (step === "funnel") {
     return (
       <FunnelStep
@@ -209,7 +213,10 @@ export function ShareFlow({
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            onClick={() => void handleCheckFunnel()}
+            onClick={() => {
+              setKind("download");
+              void handleCheckFunnel();
+            }}
             disabled={checkingFunnel}
           >
             Download Link
@@ -217,15 +224,21 @@ export function ShareFlow({
         </div>
         <div className="choice">
           <div className="c-body">
-            <div className="c-title">
-              Drop Link <span className="badge slice">Later · #25</span>
-            </div>
+            <div className="c-title">Drop Link</div>
             <div className="c-sub">
               Recipients can upload files into a folder without seeing its
               contents.
             </div>
           </div>
-          <button type="button" className="btn btn-outline btn-sm" disabled>
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            onClick={() => {
+              setKind("drop");
+              void handleCheckFunnel();
+            }}
+            disabled={!entry.isDir || checkingFunnel}
+          >
             Drop Link
           </button>
         </div>
@@ -258,11 +271,19 @@ export function ShareFlow({
     return (
       <Dialog titleId={titleId} onEscape={onClose}>
         <h2 id={titleId} className="dialog-title">
-          Create a Download Link
+          {isDrop ? "Create a Drop Link" : "Create a Download Link"}
         </h2>
         <p className="dialog-body">
-          Target: {entry.name} · {folder.name}
+          Target: {entry.name}
+          {isDrop ? "/" : ""} · {folder.name}
         </p>
+        {isDrop ? (
+          <p className="dialog-body" style={{ marginTop: 8 }}>
+            Recipients can upload files into {entry.name}. They cannot see what
+            is already in the folder. Uploads are untrusted — no antivirus
+            scanning in v1.
+          </p>
+        ) : null}
         <div className="field">
           <label className="field-label" htmlFor="share-link-label">
             Label (optional)
@@ -271,7 +292,7 @@ export function ShareFlow({
             id="share-link-label"
             className="text-input"
             type="text"
-            placeholder="e.g. Q3 report for Alex"
+            placeholder={isDrop ? "e.g. Drop files here" : "e.g. Q3 report for Alex"}
             value={label}
             onChange={(event) => setLabel(event.target.value)}
             autoFocus
@@ -345,10 +366,11 @@ export function ShareFlow({
     return (
       <Dialog titleId={titleId}>
         <h2 id={titleId} className="dialog-title">
-          Create a Download Link
+          {isDrop ? "Create a Drop Link" : "Create a Download Link"}
         </h2>
         <p className="dialog-body">
-          Target: {entry.name} · {folder.name}
+          Target: {entry.name}
+          {isDrop ? "/" : ""} · {folder.name}
         </p>
         <div className="status-line" role="status">
           <span className="dot warn" />
@@ -403,6 +425,11 @@ export function ShareFlow({
             is active until it expires or you revoke it.
           </span>
         </div>
+        {isDrop ? (
+          <p className="note-line" style={{ marginTop: 12 }}>
+            Untrusted uploads — no antivirus scanning in v1.
+          </p>
+        ) : null}
         <div className="d-actions">
           <button
             type="button"
