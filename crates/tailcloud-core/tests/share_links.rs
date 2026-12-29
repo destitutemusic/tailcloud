@@ -1248,13 +1248,63 @@ fn link_server_routes_pages_streaming_zip_headers_and_confinement() {
     fs::write(inbox.join("nested").join("inner.txt"), b"inner content").unwrap();
     let outside = temp.path().join("secret.txt");
     fs::write(&outside, b"TOP SECRET").unwrap();
+    let outside_dir = temp.path().join("outside-dir");
+    fs::create_dir(&outside_dir).unwrap();
+    fs::write(outside_dir.join("leak.txt"), b"LEAK").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, inbox.join("escape.txt")).unwrap();
+    {
+        std::os::unix::fs::symlink(&outside, inbox.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, inbox.join("escape-dir")).unwrap();
+    }
 
     let fake = FakeFunnel::new(serve_private_config(), true);
     let clock = Arc::new(FixedClock::new(1_800_000_000));
     let file_link = create_link(&fake, &store, clock.as_ref(), "notes.md", None, Some(7)).unwrap();
     let folder_link = create_link(&fake, &store, clock.as_ref(), "Inbox", None, Some(7)).unwrap();
+
+    // Symlink targets pointing outside the link's root are refused at link
+    // creation, not just hidden from listings/downloads.
+    #[cfg(unix)]
+    {
+        assert!(matches!(
+            create_link(
+                &fake,
+                &store,
+                clock.as_ref(),
+                "Inbox/escape.txt",
+                None,
+                Some(7)
+            ),
+            Err(LinkError::InvalidTarget(_))
+        ));
+        assert!(matches!(
+            create_link(
+                &fake,
+                &store,
+                clock.as_ref(),
+                "Inbox/escape-dir/leak.txt",
+                None,
+                Some(7)
+            ),
+            Err(LinkError::InvalidTarget(_))
+        ));
+        assert!(matches!(
+            create_drop_link(
+                &fake,
+                &store.lock().unwrap(),
+                clock.as_ref(),
+                LINK_PORT,
+                DownloadLinkRequest {
+                    shared_folder_id: "documents",
+                    target: "Inbox/escape-dir",
+                    label: None,
+                    expiry_days: Some(7),
+                    password: None,
+                },
+            ),
+            Err(LinkError::InvalidTarget(_))
+        ));
+    }
 
     let server = start_link_server(LinkServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -1682,12 +1732,16 @@ fn link_server_password_prompt_cookie_sessions_file_zip_and_invalidation() {
     assert!(wrong.body_text().contains("Incorrect password. Try again."));
     assert!(set_cookie_value(&wrong).is_none());
 
-    // Correct password: 303 redirect + scoped HttpOnly 1h cookie.
+    // Correct password: 303 redirect + scoped HttpOnly Secure 1h cookie even
+    // when a client-supplied X-Forwarded-Proto tries to claim plain HTTP.
     let correct = raw_http_request(
         addr,
         "POST",
         &format!("/s/{}", file_link.token),
-        &[("Content-Type", "application/x-www-form-urlencoded")],
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("X-Forwarded-Proto", "http"),
+        ],
         &form_body("s3cret pass"),
     );
     assert_eq!(correct.status, 303);
@@ -1701,7 +1755,7 @@ fn link_server_password_prompt_cookie_sessions_file_zip_and_invalidation() {
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("Max-Age=3600"));
     assert!(set_cookie.contains("SameSite=Lax"));
-    assert!(!set_cookie.contains("Secure"));
+    assert!(set_cookie.contains("Secure"));
     let cookie = cookie_pair(&set_cookie);
     let cookie_value = cookie
         .strip_prefix("tc_session=")
@@ -1750,15 +1804,12 @@ fn link_server_password_prompt_cookie_sessions_file_zip_and_invalidation() {
     assert!(cross_link.body_text().contains("Enter the password"));
     assert!(!cross_link.body_text().contains("Q3 report.pdf"));
 
-    // HTTPS proxy header adds Secure to the cookie; folder auth unlocks zip.
+    // Folder auth unlocks zip and sets the same Secure scoped cookie.
     let folder_auth = raw_http_request(
         addr,
         "POST",
         &format!("/s/{}/zip", folder_link.token),
-        &[
-            ("Content-Type", "application/x-www-form-urlencoded"),
-            ("X-Forwarded-Proto", "https"),
-        ],
+        &[("Content-Type", "application/x-www-form-urlencoded")],
         &form_body("folder pass"),
     );
     assert_eq!(folder_auth.status, 303);
@@ -2528,6 +2579,12 @@ fn drop_page_uploads_lands_files_collisions_sanitisation_and_download_links_unaf
         assert!(!inbox.join("evil.txt").exists());
         assert!(!folder.join("evil.txt").exists());
         assert!(!folder.join("dir").exists());
+        assert!(part_files(&inbox).is_empty());
+    }
+    let overlong = "a".repeat(256);
+    for bad_name in ["   ", overlong.as_str()] {
+        let response = upload_request(addr, &drop.token, bad_name, b"bad", &[]);
+        assert_eq!(response.status, 400, "bad filename {bad_name:?}");
         assert!(part_files(&inbox).is_empty());
     }
 

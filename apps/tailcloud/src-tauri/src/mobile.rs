@@ -28,7 +28,7 @@ use tailcloud_core::service::{
     AnnouncedHost, FileHostPinStore, MobileListener, MobileListenerConfig,
     DEFAULT_MOBILE_OFFLINE_AFTER_SECS, HOST_SERVICE_PORT,
 };
-use tailcloud_core::store::LinkRequestPolicy;
+use tailcloud_core::store::{prepare_private_data_dir, LinkRequestPolicy};
 use tailcloud_core::taildrive::{
     machine_segment_from_magic_dns_name, validate_item_name, TaildriveClient, TaildriveConfig,
     TaildriveError, TaildriveHostContext, WebDavEntry,
@@ -566,6 +566,7 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         Some(dir) => PathBuf::from(dir),
         None => app.path().app_data_dir()?,
     };
+    prepare_private_data_dir(&data_dir)?;
     let pin_store = Arc::new(FileHostPinStore::new(
         data_dir.join("tailcloud-mobile-host-pins.json"),
     ));

@@ -267,6 +267,14 @@ pub fn start_host_service(
     if config.bind_addrs.is_empty() {
         return Err(HostServiceStartError::NoAddresses);
     }
+    for addr in &config.bind_addrs {
+        if addr.ip().is_unspecified() || addr.ip().is_multicast() {
+            return Err(HostServiceStartError::Bind {
+                addr: *addr,
+                message: "refusing wildcard or multicast bind address".to_string(),
+            });
+        }
+    }
     let bound = bind_listeners(&config.bind_addrs)?;
     let inner = Arc::new(HostServiceInner {
         hello: config.hello,
@@ -873,8 +881,8 @@ impl FileHostPinStore {
         let Some(parent) = self.path.parent() else {
             return;
         };
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            let _ = fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            let _ = crate::store::prepare_private_data_dir(parent);
         }
         let Ok(bytes) = serde_json::to_vec_pretty(map) else {
             return;
@@ -882,8 +890,27 @@ impl FileHostPinStore {
         let mut temp = self.path.as_os_str().to_os_string();
         temp.push(".tmp");
         let temp_path = PathBuf::from(temp);
-        if fs::write(&temp_path, bytes).is_ok() {
-            let _ = fs::rename(&temp_path, &self.path);
+        let write_result = (|| -> std::io::Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+            }
+            std::io::Write::write_all(&mut file, &bytes)?;
+            std::io::Write::flush(&mut file)?;
+            drop(file);
+            fs::rename(&temp_path, &self.path)
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp_path);
         }
     }
 }
