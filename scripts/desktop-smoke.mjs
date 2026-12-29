@@ -83,6 +83,7 @@ function smokeEnv(dataDir, outFile, expect, extraEnv = {}) {
     TAILCLOUD_DATA_DIR: dataDir,
     TAILCLOUD_DISABLE_AUTOSTART: "1",
     TAILCLOUD_TAILSCALE_BIN: fakeTailscale,
+    TAILCLOUD_TAILSCALE_SOCKET: path.join(tempRoot, "no-tailscale.sock"),
     TAILCLOUD_SMOKE_OUT: outFile,
     TAILCLOUD_SMOKE_EXPECT: expect,
     WEBKIT_DISABLE_COMPOSITING_MODE: "1",

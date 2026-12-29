@@ -14,6 +14,34 @@ export interface FileEntry {
   modified: string | null;
 }
 
+export type LinkStatus = "active" | "expired" | "revoked";
+export type LinkTargetKind = "file" | "folder";
+
+export interface ShareLink {
+  id: string;
+  kind: "download" | "drop" | string;
+  sharedFolderId: string;
+  target: string;
+  targetKind: LinkTargetKind;
+  label: string | null;
+  expiryDays: number | null;
+  createdAt: number;
+  expiresAt: number | null;
+  revoked: boolean;
+  status: LinkStatus;
+  url: string;
+}
+
+export type FunnelState = "ready" | "approval_required" | "ports_taken";
+
+export interface FunnelStatus {
+  state: FunnelState;
+  funnelPort: number | null;
+  linkPort: number;
+  command: string | null;
+  mounted: boolean;
+}
+
 export interface Settings {
   launchAtLogin: boolean;
   alertsEnabled: boolean;
@@ -150,4 +178,21 @@ export const api = {
   ) => invoke<void>("client_delete_item", { host, share, path, name }),
   listHostFolder: (id: string) =>
     invoke<FileEntry[]>("list_host_folder", { id }),
+  createShareLink: (
+    sharedFolderId: string,
+    target: string,
+    label: string | null,
+    expiryDays: number | null,
+  ) =>
+    invoke<ShareLink>("create_share_link", {
+      sharedFolderId,
+      target,
+      label,
+      expiryDays,
+    }),
+  listShareLinks: (sharedFolderId: string) =>
+    invoke<ShareLink[]>("list_share_links", { sharedFolderId }),
+  revokeShareLink: (id: string) =>
+    invoke<ShareLink>("revoke_share_link", { id }),
+  getFunnelStatus: () => invoke<FunnelStatus>("get_funnel_status"),
 };

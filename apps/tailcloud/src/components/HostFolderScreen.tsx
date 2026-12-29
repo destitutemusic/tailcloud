@@ -1,5 +1,6 @@
-import type { FileEntry, SharedFolder } from "../lib/bridge";
+import type { FileEntry, ShareLink, SharedFolder } from "../lib/bridge";
 import { FileTable } from "./FileTable";
+import { LinksTab } from "./LinksTab";
 
 interface HostFolderScreenProps {
   folder: SharedFolder;
@@ -7,8 +8,16 @@ interface HostFolderScreenProps {
   entries: FileEntry[];
   loading: boolean;
   error: string | null;
+  links: ShareLink[];
+  linksLoading: boolean;
+  linksError: string | null;
   onTabChange: (tab: "contents" | "links") => void;
   onRetry: () => void;
+  onRetryLinks: () => void;
+  onShare: (entry: FileEntry) => void;
+  onCopyLink: (url: string) => Promise<void> | void;
+  onRevokeLink: (link: ShareLink) => void;
+  onGoToContents: () => void;
 }
 
 export function HostFolderScreen({
@@ -17,9 +26,19 @@ export function HostFolderScreen({
   entries,
   loading,
   error,
+  links,
+  linksLoading,
+  linksError,
   onTabChange,
   onRetry,
+  onRetryLinks,
+  onShare,
+  onCopyLink,
+  onRevokeLink,
+  onGoToContents,
 }: HostFolderScreenProps) {
+  const activeLinkCount = links.filter((link) => link.status === "active").length;
+
   return (
     <>
       {folder.available === false ? (
@@ -52,23 +71,20 @@ export function HostFolderScreen({
           className={`tab ${tab === "links" ? "active" : ""}`}
           onClick={() => onTabChange("links")}
         >
-          Links <span className="badge slice">Slice 03</span>
+          Links <span className="badge">{activeLinkCount}</span>
         </button>
       </div>
 
       {tab === "links" ? (
-        <div className="placeholder">
-          <span className="badge slice">Placeholder · Slice 03</span>
-          <h3>Share Links for this Shared Folder</h3>
-          <p>
-            Download Links, Drop Links, Client Link Requests and the activity
-            log are added in Slice 03.
-          </p>
-          <p className="note-line">
-            Client link requests are off by default for every new Shared
-            Folder.
-          </p>
-        </div>
+        <LinksTab
+          links={links}
+          loading={linksLoading}
+          error={linksError}
+          onRetry={onRetryLinks}
+          onCopy={onCopyLink}
+          onRevoke={onRevokeLink}
+          onGoToContents={onGoToContents}
+        />
       ) : (
         <>
           <p className="note-line" style={{ marginBottom: 14 }}>
@@ -108,7 +124,20 @@ export function HostFolderScreen({
               </div>
             </div>
           ) : null}
-          {entries.length > 0 ? <FileTable entries={entries} /> : null}
+          {entries.length > 0 ? (
+            <FileTable
+              entries={entries}
+              renderInlineActions={(entry) => (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => onShare(entry)}
+                >
+                  Share
+                </button>
+              )}
+            />
+          ) : null}
         </>
       )}
     </>

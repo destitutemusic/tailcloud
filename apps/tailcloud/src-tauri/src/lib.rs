@@ -24,17 +24,25 @@ use tailcloud_core::clock::{Clock, SystemClock};
 use tailcloud_core::discovery::{
     AnnounceTrigger, AnnouncerConfig, DiscoveredHost, Discovery, DiscoveryConfig, HostAnnouncer,
 };
+use tailcloud_core::funnel::{
+    funnel_status as core_funnel_status, FunnelError, FunnelStateKind, FunnelStatus,
+};
 use tailcloud_core::hello::HelloPayload;
 use tailcloud_core::host::{
     attach_folder as core_attach_folder, list_local_folder, remove_folder as core_remove_folder,
     shared_folder_availability, LocalEntry,
 };
-use tailcloud_core::links::{quit_warning, ActiveLinks, NoActiveLinks};
+use tailcloud_core::links::{
+    create_download_link, link_status, quit_warning, recipient_url, reconcile_funnel_at_startup,
+    remembered_funnel_hostname, remembered_funnel_port, revoke_link, start_link_server,
+    ActiveLinks, DownloadLinkRequest, LinkError, LinkServerConfig, RunningLinkServer,
+    StoreActiveLinks,
+};
 use tailcloud_core::service::{
     start_host_service, HostServiceConfig, HostServiceStartError, RunningHostService,
     HOST_SERVICE_PORT,
 };
-use tailcloud_core::store::{SharedFolder, Store, StoreError};
+use tailcloud_core::store::{ShareLink, SharedFolder, Store, StoreError};
 use tailcloud_core::taildrive::{
     validate_item_name, TaildriveClient, TaildriveConfig, TaildriveError, WebDavEntry,
 };
@@ -84,6 +92,7 @@ pub struct AppState {
     discovery: Arc<Discovery>,
     taildrive: TaildriveClient,
     host_service: Mutex<HostServiceManager>,
+    link_server: RunningLinkServer,
 }
 
 #[derive(Debug, Serialize)]
@@ -148,6 +157,69 @@ impl From<LocalEntry> for FileEntryDto {
             is_dir: entry.is_dir,
             size: entry.size,
             modified: entry.modified,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareLinkDto {
+    id: String,
+    kind: String,
+    shared_folder_id: String,
+    target: String,
+    target_kind: String,
+    label: Option<String>,
+    expiry_days: Option<u32>,
+    created_at: i64,
+    expires_at: Option<i64>,
+    revoked: bool,
+    status: String,
+    url: String,
+}
+
+impl ShareLinkDto {
+    fn from_link(link: &ShareLink, now: i64, url: String) -> Self {
+        Self {
+            id: link.id.clone(),
+            kind: link.kind.clone(),
+            shared_folder_id: link.shared_folder_id.clone(),
+            target: link.target.clone(),
+            target_kind: link.target_kind.clone(),
+            label: link.label.clone(),
+            expiry_days: link.expiry_days,
+            created_at: link.created_at,
+            expires_at: link.expires_at,
+            revoked: link.revoked,
+            status: link_status(link, now).as_str().to_string(),
+            url,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FunnelStatusDto {
+    state: String,
+    funnel_port: Option<u16>,
+    link_port: u16,
+    command: Option<String>,
+    mounted: bool,
+}
+
+impl From<FunnelStatus> for FunnelStatusDto {
+    fn from(status: FunnelStatus) -> Self {
+        let state = match status.state {
+            FunnelStateKind::Ready => "ready",
+            FunnelStateKind::ApprovalRequired => "approval_required",
+            FunnelStateKind::PortsTaken => "ports_taken",
+        };
+        Self {
+            state: state.to_string(),
+            funnel_port: status.funnel_port,
+            link_port: status.link_port,
+            command: status.command,
+            mounted: status.mounted,
         }
     }
 }
@@ -498,6 +570,122 @@ fn spawn_announcer_timer(app: AppHandle) {
     });
 }
 
+/// Periodically detects when links become active/expired so the Funnel mount
+/// is removed when the last active link expires without a revoke action.
+fn spawn_funnel_timer(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut previous_active: Option<usize> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let Some(state) = app.try_state::<AppState>() else {
+                break;
+            };
+            let store = state.store.clone();
+            let tailscale = state.tailscale.clone();
+            let clock = state.clock.clone();
+            let link_port = state.link_server.local_addr().port();
+            let now = clock.now_epoch_secs();
+            let active = store
+                .lock()
+                .ok()
+                .and_then(|guard| guard.active_share_link_count(now).ok());
+            let Some(active_count) = active else {
+                continue;
+            };
+            let changed = previous_active.is_some_and(|previous| previous != active_count);
+            previous_active = Some(active_count);
+            if !changed {
+                continue;
+            }
+            if let Ok(guard) = store.lock() {
+                if let Err(err) = reconcile_funnel_at_startup(
+                    tailscale.as_ref(),
+                    &guard,
+                    clock.as_ref(),
+                    link_port,
+                ) {
+                    if !matches!(
+                        err,
+                        FunnelError::Tailscale(
+                            TailscaleError::NotRunning | TailscaleError::NotFound
+                        )
+                    ) {
+                        eprintln!("TailCloud: Funnel reconciliation failed: {err}");
+                    }
+                }
+            };
+        }
+    });
+}
+
+fn link_url(store: &Store, token: &str) -> String {
+    match (
+        remembered_funnel_hostname(store),
+        remembered_funnel_port(store),
+    ) {
+        (Some(host), Some(port)) => recipient_url(&host, port, token),
+        _ => String::new(),
+    }
+}
+
+fn map_tailscale_error(err: TailscaleError) -> CommandError {
+    match err {
+        TailscaleError::NotFound => {
+            CommandError::new("tailscale_unavailable", "Tailscale is not installed.")
+        }
+        TailscaleError::NotRunning => {
+            CommandError::new("tailscale_unavailable", "Tailscale is not running.")
+        }
+        TailscaleError::PreconditionFailed(message) => {
+            CommandError::new("funnel_conflict", message)
+        }
+        other => CommandError::new("funnel_error", other.to_string()),
+    }
+}
+
+fn map_funnel_error(err: FunnelError) -> CommandError {
+    match err {
+        FunnelError::Tailscale(err) => map_tailscale_error(err),
+        FunnelError::Store(err) => store_error(err),
+        FunnelError::NoHostName => CommandError::new(
+            "tailscale_unavailable",
+            "Tailscale status has no MagicDNS name.",
+        ),
+        FunnelError::AllPortsTaken { .. } => CommandError::new(
+            "funnel_ports_taken",
+            "Ports 443, 8443 and 10000 are in use by other services.",
+        ),
+        FunnelError::ApprovalRequired { command, .. } => {
+            CommandError::new("funnel_approval_required", command)
+        }
+    }
+}
+
+fn map_link_error(err: LinkError) -> CommandError {
+    match err {
+        LinkError::Store(err) => store_error(err),
+        LinkError::Tailscale(err) => map_tailscale_error(err),
+        LinkError::Funnel(err) => map_funnel_error(err),
+        LinkError::FolderNotFound(id) => {
+            CommandError::new("not_found", format!("Shared Folder not found: {id}"))
+        }
+        LinkError::TargetNotFound(_) => {
+            CommandError::new("not_found", "That file or folder is no longer there.")
+        }
+        LinkError::InvalidTarget(_) => {
+            CommandError::new("invalid_target", "That item can't be shared.")
+        }
+        LinkError::InvalidExpiry(_) => {
+            CommandError::new("invalid_expiry", "Choose 1, 7, 30 days or Never.")
+        }
+        LinkError::LinkNotFound(_) => {
+            CommandError::new("not_found", "That Share Link is no longer listed.")
+        }
+        LinkError::TokenGeneration(message) => CommandError::new("token_failed", message),
+        LinkError::Io(err) => CommandError::new("io_error", err.to_string()),
+    }
+}
+
 // ---- commands ---------------------------------------------------------------------------------
 
 #[tauri::command]
@@ -665,6 +853,7 @@ fn complete_onboarding(state: State<'_, AppState>) -> Result<(), CommandError> {
 
 #[tauri::command]
 fn remove_folder(id: String, state: State<'_, AppState>) -> Result<(), CommandError> {
+    let link_port = state.link_server.local_addr().port();
     {
         let store = state.store.lock().map_err(|_| lock_error())?;
         core_remove_folder(state.tailscale.as_ref(), &store, &id).map_err(|err| match err {
@@ -676,10 +865,113 @@ fn remove_folder(id: String, state: State<'_, AppState>) -> Result<(), CommandEr
             }
             tailcloud_core::host::RemoveError::Store(err) => store_error(err),
         })?;
+        let now = state.clock.now_epoch_secs();
+        let links = store.share_links_for(&id).map_err(store_error)?;
+        let mut revoked_any = false;
+        for link in links {
+            if !link.revoked {
+                store
+                    .revoke_share_link(&link.id, now)
+                    .map_err(store_error)?;
+                revoked_any = true;
+            }
+        }
+        if revoked_any {
+            let _ = reconcile_funnel_at_startup(
+                state.tailscale.as_ref(),
+                &store,
+                state.clock.as_ref(),
+                link_port,
+            );
+        }
     }
     // Removing the last Shared Folder ends the Host role and stops 47800.
     let _ = ensure_host_service_state(&state);
     Ok(())
+}
+
+#[tauri::command]
+fn create_share_link(
+    shared_folder_id: String,
+    target: String,
+    label: Option<String>,
+    expiry_days: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<ShareLinkDto, CommandError> {
+    let link_port = state.link_server.local_addr().port();
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    let link = create_download_link(
+        state.tailscale.as_ref(),
+        &store,
+        state.clock.as_ref(),
+        link_port,
+        DownloadLinkRequest {
+            shared_folder_id: &shared_folder_id,
+            target: &target,
+            label: label.as_deref(),
+            expiry_days,
+        },
+    )
+    .map_err(map_link_error)?;
+    let now = state.clock.now_epoch_secs();
+    let url = link_url(&store, &link.token);
+    Ok(ShareLinkDto::from_link(&link, now, url))
+}
+
+#[tauri::command]
+fn list_share_links(
+    shared_folder_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<ShareLinkDto>, CommandError> {
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    let folders = store.shared_folders().map_err(store_error)?;
+    if !folders
+        .iter()
+        .any(|folder| folder.share_name == shared_folder_id)
+    {
+        return Err(CommandError::new(
+            "not_found",
+            "That Shared Folder is no longer listed.",
+        ));
+    }
+    let now = state.clock.now_epoch_secs();
+    let links = store
+        .share_links_for(&shared_folder_id)
+        .map_err(store_error)?;
+    Ok(links
+        .iter()
+        .map(|link| {
+            let url = link_url(&store, &link.token);
+            ShareLinkDto::from_link(link, now, url)
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn revoke_share_link(id: String, state: State<'_, AppState>) -> Result<ShareLinkDto, CommandError> {
+    let link_port = state.link_server.local_addr().port();
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    let link = revoke_link(
+        state.tailscale.as_ref(),
+        &store,
+        state.clock.as_ref(),
+        link_port,
+        &id,
+    )
+    .map_err(map_link_error)?;
+    let now = state.clock.now_epoch_secs();
+    let url = link_url(&store, &link.token);
+    Ok(ShareLinkDto::from_link(&link, now, url))
+}
+
+#[tauri::command]
+fn get_funnel_status(state: State<'_, AppState>) -> Result<FunnelStatusDto, CommandError> {
+    let link_port = state.link_server.local_addr().port();
+    let now = state.clock.now_epoch_secs();
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    let status = core_funnel_status(state.tailscale.as_ref(), &store, link_port, now)
+        .map_err(map_funnel_error)?;
+    Ok(FunnelStatusDto::from(status))
 }
 
 #[tauri::command]
@@ -937,11 +1229,18 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         clock.clone(),
     ));
     let taildrive = TaildriveClient::new(taildrive_config_from_env());
+    let link_server = start_link_server(LinkServerConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        store: store.clone(),
+        clock: clock.clone(),
+    })?;
+    let active_links: Arc<dyn ActiveLinks> =
+        Arc::new(StoreActiveLinks::new(store.clone(), clock.clone()));
     let state = AppState {
         store,
         tailscale,
         autostart: platform::autostart_for(app.handle()),
-        active_links: Arc::new(NoActiveLinks),
+        active_links,
         quitting: AtomicBool::new(false),
         clock,
         discovery,
@@ -951,6 +1250,7 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
             running: None,
             announcer: None,
         }),
+        link_server,
     };
     {
         let guard = state
@@ -989,7 +1289,35 @@ pub fn run() {
                 eprintln!("TailCloud: tray unavailable: {err}");
             }
 
+            {
+                let state = app.state::<AppState>();
+                let store = state.store.clone();
+                let tailscale = state.tailscale.clone();
+                let clock = state.clock.clone();
+                let link_port = state.link_server.local_addr().port();
+                std::thread::spawn(move || {
+                    if let Ok(store) = store.lock() {
+                        if let Err(err) = reconcile_funnel_at_startup(
+                            tailscale.as_ref(),
+                            &store,
+                            clock.as_ref(),
+                            link_port,
+                        ) {
+                            if !matches!(
+                                err,
+                                FunnelError::Tailscale(
+                                    TailscaleError::NotRunning | TailscaleError::NotFound
+                                )
+                            ) {
+                                eprintln!("TailCloud: Funnel startup reconciliation failed: {err}");
+                            }
+                        }
+                    }
+                });
+            }
+
             spawn_announcer_timer(app.handle().clone());
+            spawn_funnel_timer(app.handle().clone());
             smoke::start(app.handle());
             Ok(())
         })
@@ -1017,6 +1345,10 @@ pub fn run() {
             attach_folder,
             complete_onboarding,
             remove_folder,
+            create_share_link,
+            list_share_links,
+            revoke_share_link,
+            get_funnel_status,
             client_list_shares,
             client_list_folder,
             client_download_file,
