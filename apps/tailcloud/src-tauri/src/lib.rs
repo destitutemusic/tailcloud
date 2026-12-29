@@ -18,6 +18,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 use tailcloud_core::clock::{Clock, SystemClock};
@@ -33,16 +34,20 @@ use tailcloud_core::host::{
     shared_folder_availability, LocalEntry,
 };
 use tailcloud_core::links::{
-    create_download_link, create_drop_link as core_create_drop_link, link_status, quit_warning,
-    recipient_url, reconcile_funnel_at_startup, remembered_funnel_hostname, remembered_funnel_port,
-    revoke_link, set_link_password, start_link_server, ActiveLinks, DownloadLinkRequest, LinkError,
-    LinkServerConfig, RunningLinkServer, StoreActiveLinks, SystemDiskSpace,
+    clear_link_log, create_download_link, create_drop_link as core_create_drop_link, delete_link,
+    edit_link, link_log, link_status, quit_warning, recipient_url, reconcile_funnel_at_startup,
+    remembered_funnel_hostname, remembered_funnel_port, revoke_link, set_link_password,
+    start_link_server, ActiveLinks, DownloadLinkRequest, EditLinkRequest, ExpiryUpdate, LinkError,
+    LinkNotifier, LinkServerConfig, PasswordUpdate, RunningLinkServer, StoreActiveLinks,
+    SystemDiskSpace,
 };
 use tailcloud_core::service::{
     start_host_service, HostServiceConfig, HostServiceStartError, RunningHostService,
     HOST_SERVICE_PORT,
 };
-use tailcloud_core::store::{ShareLink, SharedFolder, Store, StoreError};
+use tailcloud_core::store::{
+    LinkEvent, LinkRequestPolicy, ShareLink, SharedFolder, Store, StoreError, KIND_DROP,
+};
 use tailcloud_core::taildrive::{
     validate_item_name, TaildriveClient, TaildriveConfig, TaildriveError, WebDavEntry,
 };
@@ -81,12 +86,34 @@ struct HostServiceManager {
     announcer: Option<Arc<HostAnnouncer>>,
 }
 
+/// Native desktop notification implementation; core decides whether alerts
+/// are enabled at notification time.
+struct TauriNotifier {
+    app: AppHandle,
+}
+
+impl LinkNotifier for TauriNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        if let Err(err) = self
+            .app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+        {
+            eprintln!("TailCloud: could not show desktop notification: {err}");
+        }
+    }
+}
+
 /// Shared application state managed by Tauri.
 pub struct AppState {
     store: Arc<Mutex<Store>>,
     tailscale: Arc<dyn TailscaleAdapter>,
     autostart: Arc<dyn platform::Autostart>,
     active_links: Arc<dyn ActiveLinks>,
+    notifier: Arc<dyn LinkNotifier>,
     quitting: AtomicBool,
     clock: Arc<dyn Clock>,
     discovery: Arc<Discovery>,
@@ -177,10 +204,12 @@ pub struct ShareLinkDto {
     password_set: bool,
     status: String,
     url: String,
+    requested_by: Option<String>,
+    last_activity_at: Option<i64>,
 }
 
 impl ShareLinkDto {
-    fn from_link(link: &ShareLink, now: i64, url: String) -> Self {
+    fn from_link(link: &ShareLink, now: i64, url: String, last_activity_at: Option<i64>) -> Self {
         Self {
             id: link.id.clone(),
             kind: link.kind.clone(),
@@ -195,8 +224,46 @@ impl ShareLinkDto {
             password_set: link.password_hash.is_some(),
             status: link_status(link, now).as_str().to_string(),
             url,
+            requested_by: link.requested_by.clone(),
+            last_activity_at,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkEventDto {
+    id: i64,
+    link_id: String,
+    timestamp: i64,
+    event: String,
+    name: Option<String>,
+    size_bytes: Option<u64>,
+    completed: Option<bool>,
+    recipient_ip: Option<String>,
+    login_name: Option<String>,
+}
+
+impl From<LinkEvent> for LinkEventDto {
+    fn from(event: LinkEvent) -> Self {
+        Self {
+            id: event.id,
+            link_id: event.link_id,
+            timestamp: event.timestamp,
+            event: event.event,
+            name: event.name,
+            size_bytes: event.size_bytes,
+            completed: event.completed,
+            recipient_ip: event.recipient_ip,
+            login_name: event.login_name,
+        }
+    }
+}
+
+fn share_link_dto(store: &Store, link: &ShareLink, now: i64) -> ShareLinkDto {
+    let url = link_url(store, &link.token);
+    let last_activity_at = store.last_link_activity_at(&link.id).ok().flatten();
+    ShareLinkDto::from_link(link, now, url, last_activity_at)
 }
 
 #[derive(Debug, Serialize)]
@@ -517,6 +584,8 @@ fn ensure_host_service_state(state: &AppState) -> HostServiceState {
         tailscale: state.tailscale.clone(),
         store: state.store.clone(),
         clock: state.clock.clone(),
+        link_port: Some(state.link_server.local_addr().port()),
+        notifier: state.notifier.clone(),
     }) {
         Ok(running) => {
             let announcer = Arc::new(HostAnnouncer::new(
@@ -688,6 +757,7 @@ fn map_link_error(err: LinkError) -> CommandError {
         }
         LinkError::TokenGeneration(message) => CommandError::new("token_failed", message),
         LinkError::PasswordHash(message) => CommandError::new("password_failed", message),
+        LinkError::InvalidPassword(message) => CommandError::new("invalid_password", message),
         LinkError::Io(err) => CommandError::new("io_error", err.to_string()),
     }
 }
@@ -879,6 +949,17 @@ fn remove_folder(id: String, state: State<'_, AppState>) -> Result<(), CommandEr
                 store
                     .revoke_share_link(&link.id, now)
                     .map_err(store_error)?;
+                let _ = store.insert_link_event(&LinkEvent {
+                    id: 0,
+                    link_id: link.id.clone(),
+                    timestamp: now,
+                    event: "revoked".to_string(),
+                    name: None,
+                    size_bytes: None,
+                    completed: None,
+                    recipient_ip: None,
+                    login_name: None,
+                });
                 revoked_any = true;
             }
         }
@@ -922,8 +1003,7 @@ fn create_share_link(
     )
     .map_err(map_link_error)?;
     let now = state.clock.now_epoch_secs();
-    let url = link_url(&store, &link.token);
-    Ok(ShareLinkDto::from_link(&link, now, url))
+    Ok(share_link_dto(&store, &link, now))
 }
 
 #[tauri::command]
@@ -952,8 +1032,22 @@ fn create_drop_link(
     )
     .map_err(map_link_error)?;
     let now = state.clock.now_epoch_secs();
-    let url = link_url(&store, &link.token);
-    Ok(ShareLinkDto::from_link(&link, now, url))
+    Ok(share_link_dto(&store, &link, now))
+}
+
+fn ensure_shared_folder_exists(store: &Store, shared_folder_id: &str) -> Result<(), CommandError> {
+    let folders = store.shared_folders().map_err(store_error)?;
+    if folders
+        .iter()
+        .any(|folder| folder.share_name == shared_folder_id)
+    {
+        Ok(())
+    } else {
+        Err(CommandError::new(
+            "not_found",
+            "That Shared Folder is no longer listed.",
+        ))
+    }
 }
 
 #[tauri::command]
@@ -962,27 +1056,63 @@ fn list_share_links(
     state: State<'_, AppState>,
 ) -> Result<Vec<ShareLinkDto>, CommandError> {
     let store = state.store.lock().map_err(|_| lock_error())?;
-    let folders = store.shared_folders().map_err(store_error)?;
-    if !folders
-        .iter()
-        .any(|folder| folder.share_name == shared_folder_id)
-    {
-        return Err(CommandError::new(
-            "not_found",
-            "That Shared Folder is no longer listed.",
-        ));
-    }
+    ensure_shared_folder_exists(&store, &shared_folder_id)?;
     let now = state.clock.now_epoch_secs();
     let links = store
         .share_links_for(&shared_folder_id)
         .map_err(store_error)?;
     Ok(links
         .iter()
-        .map(|link| {
-            let url = link_url(&store, &link.token);
-            ShareLinkDto::from_link(link, now, url)
-        })
+        .map(|link| share_link_dto(&store, link, now))
         .collect())
+}
+
+#[tauri::command]
+fn edit_share_link(
+    id: String,
+    label: Option<String>,
+    expiry_days: Option<u32>,
+    update_expiry: bool,
+    password_action: String,
+    password: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ShareLinkDto, CommandError> {
+    let link_port = state.link_server.local_addr().port();
+    let expiry = if update_expiry {
+        match expiry_days {
+            Some(days) => ExpiryUpdate::Days(days),
+            None => ExpiryUpdate::Never,
+        }
+    } else {
+        ExpiryUpdate::Keep
+    };
+    let password_update = match password_action.as_str() {
+        "keep" => PasswordUpdate::Keep,
+        "remove" => PasswordUpdate::Remove,
+        "set" => PasswordUpdate::Set(password.as_deref().unwrap_or("")),
+        _ => {
+            return Err(CommandError::new(
+                "invalid_request",
+                "Choose keep, set or remove for the password.",
+            ))
+        }
+    };
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    let link = edit_link(
+        state.tailscale.as_ref(),
+        &store,
+        state.clock.as_ref(),
+        link_port,
+        &id,
+        EditLinkRequest {
+            label: label.as_deref(),
+            expiry,
+            password: password_update,
+        },
+    )
+    .map_err(map_link_error)?;
+    let now = state.clock.now_epoch_secs();
+    Ok(share_link_dto(&store, &link, now))
 }
 
 #[tauri::command]
@@ -998,8 +1128,22 @@ fn revoke_share_link(id: String, state: State<'_, AppState>) -> Result<ShareLink
     )
     .map_err(map_link_error)?;
     let now = state.clock.now_epoch_secs();
-    let url = link_url(&store, &link.token);
-    Ok(ShareLinkDto::from_link(&link, now, url))
+    Ok(share_link_dto(&store, &link, now))
+}
+
+#[tauri::command]
+fn delete_share_link(id: String, state: State<'_, AppState>) -> Result<(), CommandError> {
+    let link_port = state.link_server.local_addr().port();
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    delete_link(
+        state.tailscale.as_ref(),
+        &store,
+        state.clock.as_ref(),
+        link_port,
+        &id,
+    )
+    .map_err(map_link_error)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1009,10 +1153,87 @@ fn set_share_link_password(
     state: State<'_, AppState>,
 ) -> Result<ShareLinkDto, CommandError> {
     let store = state.store.lock().map_err(|_| lock_error())?;
-    let link = set_link_password(&store, &id, password.as_deref()).map_err(map_link_error)?;
+    let link = set_link_password(&store, state.clock.as_ref(), &id, password.as_deref())
+        .map_err(map_link_error)?;
     let now = state.clock.now_epoch_secs();
-    let url = link_url(&store, &link.token);
-    Ok(ShareLinkDto::from_link(&link, now, url))
+    Ok(share_link_dto(&store, &link, now))
+}
+
+#[tauri::command]
+fn list_link_events(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<LinkEventDto>, CommandError> {
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    let events = link_log(&store, &id).map_err(map_link_error)?;
+    Ok(events.into_iter().map(LinkEventDto::from).collect())
+}
+
+#[tauri::command]
+fn clear_link_events(id: String, state: State<'_, AppState>) -> Result<(), CommandError> {
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    clear_link_log(&store, &id).map_err(map_link_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_link_request_policy(
+    shared_folder_id: String,
+    state: State<'_, AppState>,
+) -> Result<LinkRequestPolicy, CommandError> {
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    ensure_shared_folder_exists(&store, &shared_folder_id)?;
+    store
+        .link_request_policy(&shared_folder_id)
+        .map_err(store_error)
+}
+
+#[tauri::command]
+fn set_link_request_policy(
+    shared_folder_id: String,
+    requests_enabled: bool,
+    allowed_kinds: Vec<String>,
+    max_expiry_days: Option<u32>,
+    password_required: bool,
+    state: State<'_, AppState>,
+) -> Result<LinkRequestPolicy, CommandError> {
+    let mut kinds: Vec<String> = Vec::new();
+    for kind in allowed_kinds {
+        if kind != "download" && kind != KIND_DROP {
+            return Err(CommandError::new(
+                "invalid_policy",
+                "Link Requests allow Download and Drop only.",
+            ));
+        }
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    if kinds.is_empty() {
+        return Err(CommandError::new(
+            "invalid_policy",
+            "Choose at least one allowed link kind.",
+        ));
+    }
+    if max_expiry_days == Some(0) {
+        return Err(CommandError::new(
+            "invalid_policy",
+            "Choose a maximum expiry or No maximum.",
+        ));
+    }
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    ensure_shared_folder_exists(&store, &shared_folder_id)?;
+    let policy = LinkRequestPolicy {
+        shared_folder_id,
+        requests_enabled,
+        allowed_kinds: kinds,
+        max_expiry_days,
+        password_required,
+    };
+    store
+        .set_link_request_policy(&policy)
+        .map_err(store_error)?;
+    Ok(policy)
 }
 
 #[tauri::command]
@@ -1280,11 +1501,15 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         clock.clone(),
     ));
     let taildrive = TaildriveClient::new(taildrive_config_from_env());
+    let notifier: Arc<dyn LinkNotifier> = Arc::new(TauriNotifier {
+        app: app.handle().clone(),
+    });
     let link_server = start_link_server(LinkServerConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         store: store.clone(),
         clock: clock.clone(),
         disk_space: Arc::new(SystemDiskSpace),
+        notifier: notifier.clone(),
     })?;
     let active_links: Arc<dyn ActiveLinks> =
         Arc::new(StoreActiveLinks::new(store.clone(), clock.clone()));
@@ -1293,6 +1518,7 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         tailscale,
         autostart: platform::autostart_for(app.handle()),
         active_links,
+        notifier,
         quitting: AtomicBool::new(false),
         clock,
         discovery,
@@ -1322,7 +1548,8 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_clipboard_manager::init());
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_notification::init());
 
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_autostart::init(
@@ -1400,8 +1627,14 @@ pub fn run() {
             create_share_link,
             create_drop_link,
             list_share_links,
+            edit_share_link,
             revoke_share_link,
+            delete_share_link,
             set_share_link_password,
+            list_link_events,
+            clear_link_events,
+            get_link_request_policy,
+            set_link_request_policy,
             get_funnel_status,
             client_list_shares,
             client_list_folder,

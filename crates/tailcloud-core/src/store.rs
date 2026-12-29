@@ -49,7 +49,29 @@ pub struct ShareLink {
     pub expires_at: Option<i64>,
     pub revoked: bool,
     pub revoked_at: Option<i64>,
+    /// Tailscale `LoginName` of the Client whose Link Request created this
+    /// link; `None` for Host-created links.
+    pub requested_by: Option<String>,
 }
+
+/// One persisted entry in a Share Link's activity log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkEvent {
+    pub id: i64,
+    pub link_id: String,
+    pub timestamp: i64,
+    pub event: String,
+    pub name: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub completed: Option<bool>,
+    pub recipient_ip: Option<String>,
+    pub login_name: Option<String>,
+}
+
+/// Placeholder stored for legacy Link Request rows that recorded only
+/// `password_set` without a hash. Verification always fails until the Host
+/// Owner sets or removes a password, so migrated links never lose protection.
+pub const LEGACY_PASSWORD_SENTINEL: &str = "!legacy-password-required";
 
 /// A live password-session cookie value, stored only as a hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +175,7 @@ impl Store {
             }
         }
 
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
 
         #[cfg(unix)]
         {
@@ -205,7 +227,8 @@ impl Store {
                  created_at INTEGER NOT NULL,
                  expires_at INTEGER,
                  revoked INTEGER NOT NULL DEFAULT 0,
-                 revoked_at INTEGER
+                 revoked_at INTEGER,
+                 requested_by TEXT
              );
              CREATE TABLE IF NOT EXISTS link_sessions (
                  token_hash TEXT PRIMARY KEY,
@@ -213,18 +236,118 @@ impl Store {
                  created_at INTEGER NOT NULL,
                  expires_at INTEGER NOT NULL
              );
-             PRAGMA user_version = 4;",
+             CREATE TABLE IF NOT EXISTS link_events (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 link_id TEXT NOT NULL,
+                 timestamp INTEGER NOT NULL,
+                 event TEXT NOT NULL,
+                 name TEXT,
+                 size_bytes INTEGER,
+                 completed INTEGER,
+                 recipient_ip TEXT,
+                 login_name TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_link_events_link
+                 ON link_events(link_id, timestamp DESC, id DESC);",
         )?;
-        let has_password_hash = {
+        let columns = {
             let mut statement = conn.prepare("PRAGMA table_info(share_links)")?;
             let names = statement
                 .query_map([], |row| row.get::<_, String>(1))?
                 .collect::<Result<Vec<_>, _>>()?;
-            names.iter().any(|name| name == "password_hash")
+            names
         };
-        if !has_password_hash {
+        if !columns.iter().any(|name| name == "password_hash") {
             conn.execute_batch("ALTER TABLE share_links ADD COLUMN password_hash TEXT;")?;
         }
+        if !columns.iter().any(|name| name == "requested_by") {
+            conn.execute_batch("ALTER TABLE share_links ADD COLUMN requested_by TEXT;")?;
+        }
+
+        // Migrate legacy v4 stub Link Requests into the unified Share Link
+        // store, preserving ownership and revoke state, then clear the legacy
+        // table so deleted links are never recreated on a later startup.
+        let legacy = {
+            let mut statement = conn.prepare(
+                "SELECT id, shared_folder_id, target, kind, expiry_days, password_set,
+                        requested_by, token, created_at, expires_at, revoked
+                 FROM link_requests ORDER BY rowid ASC",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)? != 0,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, i64>(10)? != 0,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if !legacy.is_empty() {
+            let tx = conn.transaction()?;
+            for (
+                id,
+                shared_folder_id,
+                target,
+                kind,
+                expiry_days,
+                password_set,
+                requested_by,
+                token,
+                created_at,
+                expires_at,
+                revoked,
+            ) in legacy
+            {
+                let target_kind = if kind == KIND_DROP {
+                    TARGET_KIND_FOLDER
+                } else {
+                    TARGET_KIND_FILE
+                };
+                let password_hash = password_set.then(|| LEGACY_PASSWORD_SENTINEL.to_string());
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO share_links
+                         (id, token, kind, shared_folder_id, target, target_kind, label,
+                          expiry_days, password_hash, created_at, expires_at, revoked,
+                          revoked_at, requested_by)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        id,
+                        token,
+                        kind,
+                        shared_folder_id,
+                        target,
+                        target_kind,
+                        expiry_days,
+                        password_hash,
+                        created_at,
+                        expires_at,
+                        i64::from(revoked),
+                        revoked.then_some(created_at),
+                        requested_by,
+                    ],
+                )?;
+                if inserted > 0 {
+                    tx.execute(
+                        "INSERT INTO link_events
+                             (link_id, timestamp, event, name, size_bytes, completed,
+                              recipient_ip, login_name)
+                         VALUES (?1, ?2, 'created', ?3, NULL, NULL, NULL, ?4)",
+                        params![id, created_at, target, requested_by],
+                    )?;
+                }
+            }
+            tx.execute("DELETE FROM link_requests", [])?;
+            tx.commit()?;
+        }
+        conn.execute_batch("PRAGMA user_version = 5;")?;
 
         Ok(Self { conn })
     }
@@ -375,38 +498,58 @@ impl Store {
         Ok(())
     }
 
+    /// Compatibility helper for older callers/tests: inserts a granted Link
+    /// Request into the unified Share Link table with request provenance.
     pub fn insert_link_request(&self, request: &StoredLinkRequest) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT INTO link_requests
-                 (id, shared_folder_id, target, kind, expiry_days, password_set,
-                  requested_by, token, created_at, expires_at, revoked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                request.id,
-                request.shared_folder_id,
-                request.target,
-                request.kind,
-                request.expiry_days.map(i64::from),
-                i64::from(request.password_set),
-                request.requested_by,
-                request.token,
-                request.created_at,
-                request.expires_at,
-                i64::from(request.revoked),
-            ],
-        )?;
+        let link = ShareLink {
+            id: request.id.clone(),
+            token: request.token.clone(),
+            kind: request.kind.clone(),
+            shared_folder_id: request.shared_folder_id.clone(),
+            target: request.target.clone(),
+            target_kind: if request.kind == KIND_DROP {
+                TARGET_KIND_FOLDER.to_string()
+            } else {
+                TARGET_KIND_FILE.to_string()
+            },
+            label: None,
+            expiry_days: request.expiry_days,
+            password_hash: request
+                .password_set
+                .then(|| LEGACY_PASSWORD_SENTINEL.to_string()),
+            created_at: request.created_at,
+            expires_at: request.expires_at,
+            revoked: request.revoked,
+            revoked_at: request.revoked.then_some(request.created_at),
+            requested_by: Some(request.requested_by.clone()),
+        };
+        self.insert_share_link(&link)?;
+        self.insert_link_event(&LinkEvent {
+            id: 0,
+            link_id: link.id.clone(),
+            timestamp: link.created_at,
+            event: "created".to_string(),
+            name: Some(link.target.clone()),
+            size_bytes: None,
+            completed: None,
+            recipient_ip: None,
+            login_name: Some(request.requested_by.clone()),
+        })?;
         Ok(())
     }
 
-    /// Lists requests submitted by one Tailscale login name, newest first.
+    /// Lists granted Link Requests submitted by one Tailscale login name,
+    /// newest first. Backed by the unified `share_links` table.
     pub fn link_requests_for(
         &self,
         requested_by: &str,
     ) -> Result<Vec<StoredLinkRequest>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, shared_folder_id, target, kind, expiry_days, password_set,
-                    requested_by, token, created_at, expires_at, revoked
-             FROM link_requests WHERE requested_by = ?1 ORDER BY created_at DESC, rowid DESC",
+            "SELECT id, shared_folder_id, target, kind, expiry_days,
+                    password_hash IS NOT NULL, requested_by, token, created_at,
+                    expires_at, revoked
+             FROM share_links WHERE requested_by = ?1
+             ORDER BY created_at DESC, rowid DESC",
         )?;
         let rows = statement.query_map(params![requested_by], |row| {
             let expiry_days: Option<i64> = row.get(4)?;
@@ -434,14 +577,20 @@ impl Store {
         Ok(requests)
     }
 
-    /// Marks a Link Request revoked (permanent). Used by tests now and the
-    /// Share Links ticket later.
+    /// Marks a granted Link Request revoked (permanent) in the unified store.
     pub fn revoke_link_request(&self, id: &str) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
-            "UPDATE link_requests SET revoked = 1 WHERE id = ?1",
-            params![id],
-        )?;
-        Ok(changed > 0)
+        self.revoke_share_link(id, self.link_created_at(id)?.unwrap_or(0))
+    }
+
+    fn link_created_at(&self, id: &str) -> Result<Option<i64>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT created_at FROM share_links WHERE id = ?1")?;
+        let mut rows = statement.query(params![id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
     }
 
     // ---- Share Links -------------------------------------------------------------------------
@@ -450,8 +599,9 @@ impl Store {
         self.conn.execute(
             "INSERT INTO share_links
                  (id, token, kind, shared_folder_id, target, target_kind, label,
-                  expiry_days, password_hash, created_at, expires_at, revoked, revoked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  expiry_days, password_hash, created_at, expires_at, revoked,
+                  revoked_at, requested_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 link.id,
                 link.token,
@@ -466,6 +616,7 @@ impl Store {
                 link.expires_at,
                 i64::from(link.revoked),
                 link.revoked_at,
+                link.requested_by,
             ],
         )?;
         Ok(())
@@ -473,7 +624,8 @@ impl Store {
 
     const SHARE_LINK_COLUMNS: &'static str =
         "id, token, kind, shared_folder_id, target, target_kind, label,
-         expiry_days, password_hash, created_at, expires_at, revoked, revoked_at";
+         expiry_days, password_hash, created_at, expires_at, revoked, revoked_at,
+         requested_by";
 
     fn select_share_links(
         &self,
@@ -573,6 +725,127 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Updates a link's editable fields. `password_change` is `None` when the
+    /// password is unchanged, `Some(None)` to remove it, or `Some(Some(hash))`
+    /// to set/change it (which invalidates every existing session).
+    pub fn update_share_link(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        expiry_days: Option<u32>,
+        expires_at: Option<i64>,
+        password_change: Option<Option<&str>>,
+    ) -> Result<bool, StoreError> {
+        let changed = match password_change {
+            Some(password_hash) => self.conn.execute(
+                "UPDATE share_links
+                 SET label = ?2, expiry_days = ?3, expires_at = ?4, password_hash = ?5
+                 WHERE id = ?1",
+                params![
+                    id,
+                    label,
+                    expiry_days.map(i64::from),
+                    expires_at,
+                    password_hash,
+                ],
+            )?,
+            None => self.conn.execute(
+                "UPDATE share_links
+                 SET label = ?2, expiry_days = ?3, expires_at = ?4
+                 WHERE id = ?1",
+                params![id, label, expiry_days.map(i64::from), expires_at],
+            )?,
+        };
+        if changed > 0 && password_change.is_some() {
+            self.delete_link_sessions_for_link(id)?;
+        }
+        Ok(changed > 0)
+    }
+
+    // ---- Activity log -------------------------------------------------------------------------
+
+    pub fn insert_link_event(&self, event: &LinkEvent) -> Result<i64, StoreError> {
+        let size = event.size_bytes.and_then(|size| i64::try_from(size).ok());
+        self.conn.execute(
+            "INSERT INTO link_events
+                 (link_id, timestamp, event, name, size_bytes, completed,
+                  recipient_ip, login_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                event.link_id,
+                event.timestamp,
+                event.event,
+                event.name,
+                size,
+                event.completed.map(i64::from),
+                event.recipient_ip,
+                event.login_name,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Events for one link, newest first.
+    pub fn link_events_for(&self, link_id: &str) -> Result<Vec<LinkEvent>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, link_id, timestamp, event, name, size_bytes, completed,
+                    recipient_ip, login_name
+             FROM link_events WHERE link_id = ?1
+             ORDER BY timestamp DESC, id DESC",
+        )?;
+        let rows = statement.query_map(params![link_id], |row| {
+            let size: Option<i64> = row.get(5)?;
+            let completed: Option<i64> = row.get(6)?;
+            Ok(LinkEvent {
+                id: row.get(0)?,
+                link_id: row.get(1)?,
+                timestamp: row.get(2)?,
+                event: row.get(3)?,
+                name: row.get(4)?,
+                size_bytes: size.and_then(|value| u64::try_from(value).ok()),
+                completed: completed.map(|value| value != 0),
+                recipient_ip: row.get(7)?,
+                login_name: row.get(8)?,
+            })
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
+    /// Timestamp of the newest event for a link, if any.
+    pub fn last_link_activity_at(&self, link_id: &str) -> Result<Option<i64>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT MAX(timestamp) FROM link_events WHERE link_id = ?1")?;
+        let mut rows = statement.query(params![link_id])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get(0)?),
+            None => Ok(None),
+        }
+    }
+
+    /// Removes every event for one link. Later events are logged normally.
+    pub fn clear_link_events(&self, link_id: &str) -> Result<usize, StoreError> {
+        let removed = self.conn.execute(
+            "DELETE FROM link_events WHERE link_id = ?1",
+            params![link_id],
+        )?;
+        Ok(removed)
+    }
+
+    /// Removes the link record, its password sessions and its entire log.
+    pub fn delete_link_with_data(&self, id: &str) -> Result<bool, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM link_sessions WHERE link_id = ?1", params![id])?;
+        tx.execute("DELETE FROM link_events WHERE link_id = ?1", params![id])?;
+        let changed = tx.execute("DELETE FROM share_links WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     pub fn delete_link_sessions_for_link(&self, link_id: &str) -> Result<(), StoreError> {
         self.conn.execute(
             "DELETE FROM link_sessions WHERE link_id = ?1",
@@ -623,10 +896,7 @@ impl Store {
     }
 
     pub fn delete_share_link(&self, id: &str) -> Result<bool, StoreError> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM share_links WHERE id = ?1", params![id])?;
-        Ok(changed > 0)
+        self.delete_link_with_data(id)
     }
 
     /// Number of active links: not revoked and not expired at `now`.
@@ -667,5 +937,6 @@ fn parse_share_link_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareLink> 
         expires_at: row.get(10)?,
         revoked: row.get::<_, i64>(11)? != 0,
         revoked_at: row.get(12)?,
+        requested_by: row.get(13)?,
     })
 }

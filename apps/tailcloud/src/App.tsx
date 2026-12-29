@@ -3,10 +3,12 @@ import { AttachScreen } from "./components/AttachScreen";
 import { ClientFilesScreen, type UploadProgress } from "./components/ClientFilesScreen";
 import { ClientFoldersScreen } from "./components/ClientFoldersScreen";
 import { DeleteEntryDialog } from "./components/DeleteEntryDialog";
+import { DeleteLinkDialog } from "./components/DeleteLinkDialog";
 import { DevicesScreen } from "./components/DevicesScreen";
+import { EditLinkDialog } from "./components/EditLinkDialog";
 import { HomeScreen } from "./components/HomeScreen";
 import { HostFolderScreen } from "./components/HostFolderScreen";
-import { LinkPasswordDialog } from "./components/LinkPasswordDialog";
+import { LinkLogDialog } from "./components/LinkLogDialog";
 import { NewFolderDialog } from "./components/NewFolderDialog";
 import { PolicyStepScreen, type PolicyRequirement } from "./components/PolicyStepScreen";
 import { PortBusyScreen } from "./components/PortBusyScreen";
@@ -39,6 +41,7 @@ import {
   REMOVE_ERROR_COPY,
   TAILSCALE_DOWNLOAD_URL,
 } from "./lib/constants";
+import { systemUiClock, useNowSeconds, type UiClock } from "./lib/clock";
 import { humanShareLabel } from "./lib/files";
 
 type Screen =
@@ -110,7 +113,16 @@ function hostConflictOr(error: unknown, fallback: string): string {
   return fallback;
 }
 
-export default function App() {
+interface AppProps {
+  clock?: UiClock;
+  refreshIntervalMs?: number;
+}
+
+export default function App({
+  clock = systemUiClock,
+  refreshIntervalMs = 30_000,
+}: AppProps = {}) {
+  const nowSeconds = useNowSeconds(clock, refreshIntervalMs);
   const [screen, setScreen] = useState<Screen>("loading");
   const [folders, setFolders] = useState<SharedFolder[]>([]);
   const [settings, setSettings] = useState<Settings>({
@@ -165,12 +177,14 @@ export default function App() {
   );
   const hostFolderLinksRequestRef = useRef(0);
   const [shareTarget, setShareTarget] = useState<FileEntry | null>(null);
+  const [editTarget, setEditTarget] = useState<ShareLink | null>(null);
+  const [logTarget, setLogTarget] = useState<ShareLink | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<ShareLink | null>(null);
   const [revokePending, setRevokePending] = useState(false);
   const [revokeError, setRevokeError] = useState<string | null>(null);
-  const [passwordTarget, setPasswordTarget] = useState<ShareLink | null>(null);
-  const [passwordPending, setPasswordPending] = useState(false);
-  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [deleteLinkTarget, setDeleteLinkTarget] = useState<ShareLink | null>(null);
+  const [deleteLinkPending, setDeleteLinkPending] = useState(false);
+  const [deleteLinkError, setDeleteLinkError] = useState<string | null>(null);
 
   // Client browsing over Taildrive.
   const [selectedHost, setSelectedHost] = useState<HostInfo | null>(null);
@@ -649,10 +663,12 @@ export default function App() {
     setHostFolderLinksError(null);
     setHostFolderLinksLoading(false);
     setShareTarget(null);
+    setEditTarget(null);
+    setLogTarget(null);
     setRevokeTarget(null);
     setRevokeError(null);
-    setPasswordTarget(null);
-    setPasswordError(null);
+    setDeleteLinkTarget(null);
+    setDeleteLinkError(null);
     setScreen("host-folder");
     if (tab === "contents") void refreshHostFolder(folder);
     void refreshHostFolderLinks(folder, true);
@@ -689,23 +705,25 @@ export default function App() {
     }
   };
 
-  const handlePasswordRequest = (link: ShareLink) => {
-    setPasswordTarget(link);
-    setPasswordError(null);
+  const handleDeleteLinkRequest = (link: ShareLink) => {
+    setDeleteLinkTarget(link);
+    setDeleteLinkError(null);
   };
 
-  const handlePasswordSubmit = async (password: string | null) => {
-    if (!passwordTarget || passwordPending) return;
-    setPasswordPending(true);
-    setPasswordError(null);
+  const handleDeleteLinkConfirm = async () => {
+    if (!deleteLinkTarget || deleteLinkPending) return;
+    setDeleteLinkPending(true);
+    setDeleteLinkError(null);
     try {
-      await api.setShareLinkPassword(passwordTarget.id, password);
-      setPasswordTarget(null);
+      await api.deleteShareLink(deleteLinkTarget.id);
+      const deletedId = deleteLinkTarget.id;
+      setDeleteLinkTarget(null);
+      if (logTarget?.id === deletedId) setLogTarget(null);
       if (hostFolder) void refreshHostFolderLinks(hostFolder, false);
     } catch {
-      setPasswordError("Couldn't update the password. Try again.");
+      setDeleteLinkError("Couldn't delete the Share Link. Try again.");
     } finally {
-      setPasswordPending(false);
+      setDeleteLinkPending(false);
     }
   };
 
@@ -1286,13 +1304,16 @@ export default function App() {
             links={hostFolderLinks}
             linksLoading={hostFolderLinksLoading}
             linksError={hostFolderLinksError}
+            nowSeconds={nowSeconds}
             onTabChange={handleHostFolderTabChange}
             onRetry={() => void refreshHostFolder(hostFolder)}
             onRetryLinks={() => void refreshHostFolderLinks(hostFolder, true)}
             onShare={handleOpenShare}
             onCopyLink={(url) => api.copyText(url)}
-            onPasswordLink={handlePasswordRequest}
+            onEditLink={(link) => setEditTarget(link)}
+            onLogLink={(link) => setLogTarget(link)}
             onRevokeLink={handleRevokeRequest}
+            onDeleteLink={handleDeleteLinkRequest}
             onGoToContents={() => handleHostFolderTabChange("contents")}
           />
         ) : screen === "client-folders" && host ? (
@@ -1406,19 +1427,40 @@ export default function App() {
         />
       ) : null}
 
-      {passwordTarget ? (
-        <LinkPasswordDialog
-          link={passwordTarget}
-          pending={passwordPending}
-          error={passwordError}
+      {editTarget ? (
+        <EditLinkDialog
+          link={editTarget}
+          onCancel={() => setEditTarget(null)}
+          onUpdated={() => {
+            setEditTarget(null);
+            if (hostFolder) void refreshHostFolderLinks(hostFolder, false);
+          }}
+        />
+      ) : null}
+
+      {logTarget ? (
+        <LinkLogDialog
+          key={logTarget.id}
+          link={logTarget}
+          onClose={() => setLogTarget(null)}
+          onCleared={() => {
+            if (hostFolder) void refreshHostFolderLinks(hostFolder, false);
+          }}
+        />
+      ) : null}
+
+      {deleteLinkTarget ? (
+        <DeleteLinkDialog
+          link={deleteLinkTarget}
+          pending={deleteLinkPending}
+          error={deleteLinkError}
           onCancel={() => {
-            if (!passwordPending) {
-              setPasswordTarget(null);
-              setPasswordError(null);
+            if (!deleteLinkPending) {
+              setDeleteLinkTarget(null);
+              setDeleteLinkError(null);
             }
           }}
-          onSubmit={(password) => void handlePasswordSubmit(password)}
-          onRemove={() => void handlePasswordSubmit(null)}
+          onConfirm={() => void handleDeleteLinkConfirm()}
         />
       ) : null}
 

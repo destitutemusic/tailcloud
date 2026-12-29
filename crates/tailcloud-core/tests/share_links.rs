@@ -14,14 +14,16 @@ use tailcloud_core::funnel::{
     funnel_command, funnel_status, sync_funnel, FunnelError, FunnelStateKind, FUNNEL_PORTS,
 };
 use tailcloud_core::links::{
-    create_download_link, create_drop_link, format_size, is_upload_part_filename, link_status,
-    quit_warning, recipient_ip, recipient_url, reconcile_funnel_at_startup, required_free_floor,
-    revoke_link, set_link_password, start_link_server, DiskSpace, DiskSpaceReader,
-    DownloadLinkRequest, LinkError, LinkServerConfig, LinkStatus, StoreActiveLinks,
-    UPLOAD_PART_PREFIX, UPLOAD_PART_SUFFIX,
+    clear_link_log, create_download_link, create_drop_link, delete_link, edit_link, format_size,
+    is_upload_part_filename, link_log, link_status, quit_warning, recipient_ip, recipient_url,
+    reconcile_funnel_at_startup, required_free_floor, revoke_link, set_link_password,
+    start_link_server, DiskSpace, DiskSpaceReader, DownloadLinkRequest, EditLinkRequest,
+    ExpiryUpdate, LinkError, LinkNotifier, LinkServerConfig, LinkStatus, NoopNotifier,
+    PasswordUpdate, StoreActiveLinks, UPLOAD_PART_PREFIX, UPLOAD_PART_SUFFIX,
 };
 use tailcloud_core::store::{
-    ShareLink, SharedFolder, Store, KIND_DOWNLOAD, KIND_DROP, TARGET_KIND_FILE, TARGET_KIND_FOLDER,
+    LinkRequestPolicy, ShareLink, SharedFolder, Store, KIND_DOWNLOAD, KIND_DROP, TARGET_KIND_FILE,
+    TARGET_KIND_FOLDER,
 };
 use tailcloud_core::tailscale::{
     ServeConfigSnapshot, TailscaleAdapter, TailscaleError, TailscaleStatus,
@@ -57,6 +59,30 @@ fn spacious_disk_space() -> Arc<dyn DiskSpaceReader> {
         total_bytes: 1_000_000_000_000,
         available_bytes: 900_000_000_000,
     }))
+}
+
+#[derive(Clone, Default)]
+struct FakeNotifier {
+    alerts: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl FakeNotifier {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn alerts(&self) -> Vec<(String, String)> {
+        self.alerts.lock().unwrap().clone()
+    }
+}
+
+impl LinkNotifier for FakeNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        self.alerts
+            .lock()
+            .unwrap()
+            .push((title.to_string(), body.to_string()));
+    }
 }
 
 struct FakeFunnel {
@@ -1147,6 +1173,7 @@ fn funnel_approval_step_and_recheck_preserve_serve_private_handlers() {
                 expires_at: Some(1_800_000_000 + 7 * 86_400),
                 revoked: false,
                 revoked_at: None,
+                requested_by: None,
             })
             .unwrap();
     }
@@ -1234,6 +1261,7 @@ fn link_server_routes_pages_streaming_zip_headers_and_confinement() {
         store: store.clone(),
         clock: clock.clone(),
         disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -1511,7 +1539,7 @@ fn password_set_change_remove_stores_only_argon2id_hashes_and_invalidates_sessio
 
     let changed = {
         let guard = store.lock().unwrap();
-        set_link_password(&guard, &protected.id, Some("new-secret-password")).unwrap()
+        set_link_password(&guard, &clock, &protected.id, Some("new-secret-password")).unwrap()
     };
     let changed_hash = changed.password_hash.clone().unwrap();
     assert!(changed_hash.starts_with("$argon2id$"));
@@ -1530,7 +1558,7 @@ fn password_set_change_remove_stores_only_argon2id_hashes_and_invalidates_sessio
 
     let removed = {
         let guard = store.lock().unwrap();
-        set_link_password(&guard, &protected.id, None).unwrap()
+        set_link_password(&guard, &clock, &protected.id, None).unwrap()
     };
     assert_eq!(removed.password_hash, None);
     {
@@ -1540,7 +1568,7 @@ fn password_set_change_remove_stores_only_argon2id_hashes_and_invalidates_sessio
             "removing the password must invalidate existing sessions"
         );
         assert!(matches!(
-            set_link_password(&guard, "missing-link", Some("x")),
+            set_link_password(&guard, &clock, "missing-link", Some("x")),
             Err(LinkError::LinkNotFound(_))
         ));
     }
@@ -1588,6 +1616,7 @@ fn link_server_password_prompt_cookie_sessions_file_zip_and_invalidation() {
         store: store.clone(),
         clock: clock.clone(),
         disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -1813,7 +1842,7 @@ fn link_server_password_prompt_cookie_sessions_file_zip_and_invalidation() {
     let old_cookie = cookie_pair(&set_cookie_value(&reauth).unwrap());
     {
         let guard = store.lock().unwrap();
-        set_link_password(&guard, &file_link.id, Some("new password")).unwrap();
+        set_link_password(&guard, clock.as_ref(), &file_link.id, Some("new password")).unwrap();
     }
     let after_change = raw_http_request(
         addr,
@@ -1847,7 +1876,7 @@ fn link_server_password_prompt_cookie_sessions_file_zip_and_invalidation() {
     // Removing the password unlocks the link (no cookie needed or set).
     {
         let guard = store.lock().unwrap();
-        set_link_password(&guard, &file_link.id, None).unwrap();
+        set_link_password(&guard, clock.as_ref(), &file_link.id, None).unwrap();
     }
     let after_remove = raw_http_request(
         addr,
@@ -1945,6 +1974,7 @@ fn password_lockout_is_per_link_and_xff_ip_and_doubles_to_cap() {
         store: store.clone(),
         clock: clock.clone(),
         disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -2135,6 +2165,7 @@ fn rate_limit_is_token_bucket_60_per_minute_burst_30_per_xff_ip() {
         store: store.clone(),
         clock: clock.clone(),
         disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -2366,6 +2397,7 @@ fn drop_page_uploads_lands_files_collisions_sanitisation_and_download_links_unaf
         store: store.clone(),
         clock: clock.clone(),
         disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -2553,6 +2585,7 @@ fn drop_upload_password_gate_lockout_and_cookie_scope() {
         store: store.clone(),
         clock: clock.clone(),
         disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -2712,6 +2745,7 @@ fn drop_upload_rate_limit_applies_to_page_and_u_using_xff() {
         store: store.clone(),
         clock: clock.clone(),
         disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -2816,6 +2850,7 @@ fn drop_upload_streams_large_file_cleans_aborted_and_startup_orphans() {
         store: store.clone(),
         clock: clock.clone(),
         disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -2912,6 +2947,7 @@ fn drop_upload_disk_floor_uses_larger_of_one_gib_or_five_percent() {
         store: store.clone(),
         clock: clock.clone(),
         disk_space: disk.clone(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -2989,6 +3025,7 @@ fn drop_upload_concurrency_is_four_per_link_and_same_name_uploads_are_atomic() {
         store: store.clone(),
         clock: clock.clone(),
         disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -3071,4 +3108,780 @@ fn drop_upload_concurrency_is_four_per_link_and_same_name_uploads_are_atomic() {
     }
 
     server.shutdown();
+}
+
+#[test]
+fn host_management_edits_expiry_password_logs_and_funnel_across_restart() {
+    let (temp, store, folder) = setup_store("Documents");
+    fs::write(folder.join("notes.md"), b"hello").unwrap();
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = Arc::new(FixedClock::new(1_800_000_000));
+    let link = create_link(
+        &fake,
+        &store,
+        clock.as_ref(),
+        "notes.md",
+        Some("Original"),
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(
+        mount_proxy(&fake.config(), 10000).as_deref(),
+        Some("http://127.0.0.1:41234")
+    );
+
+    // Creation logs `created` with the target name.
+    {
+        let guard = store.lock().unwrap();
+        let events = link_log(&guard, &link.id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "created");
+        assert_eq!(events[0].name.as_deref(), Some("notes.md"));
+        assert_eq!(events[0].timestamp, 1_800_000_000);
+        assert_eq!(events[0].completed, None);
+    }
+
+    // A label-only edit keeps expiry, does not touch the Funnel mount and
+    // does not add a lifecycle event.
+    let sets_before = fake.set_calls().len();
+    {
+        let guard = store.lock().unwrap();
+        let edited = edit_link(
+            &fake,
+            &guard,
+            clock.as_ref(),
+            LINK_PORT,
+            &link.id,
+            EditLinkRequest {
+                label: Some("Renamed"),
+                expiry: ExpiryUpdate::Keep,
+                password: PasswordUpdate::Keep,
+            },
+        )
+        .unwrap();
+        assert_eq!(edited.label.as_deref(), Some("Renamed"));
+        assert_eq!(edited.expires_at, link.expires_at);
+        assert_eq!(link_log(&guard, &link.id).unwrap().len(), 1);
+    }
+    assert_eq!(fake.set_calls().len(), sets_before);
+
+    // Setting a password stores only an Argon2id hash, logs `password_set`
+    // with no secret material, and enforces the existing password gate.
+    let protected = {
+        let guard = store.lock().unwrap();
+        let updated = edit_link(
+            &fake,
+            &guard,
+            clock.as_ref(),
+            LINK_PORT,
+            &link.id,
+            EditLinkRequest {
+                label: Some("Renamed"),
+                expiry: ExpiryUpdate::Keep,
+                password: PasswordUpdate::Set("edit-secret"),
+            },
+        )
+        .unwrap();
+        let hash = updated.password_hash.clone().unwrap();
+        assert!(hash.starts_with("$argon2id$"), "hash was {hash}");
+        assert!(!hash.contains("edit-secret"));
+        let events = link_log(&guard, &link.id).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event, "password_set");
+        assert_eq!(events[0].name, None);
+        assert!(!format!("{events:?}").contains("edit-secret"));
+        updated
+    };
+    assert_eq!(protected.label.as_deref(), Some("Renamed"));
+    let server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
+    })
+    .unwrap();
+    let addr = server.local_addr();
+    let prompt = raw_http_request(addr, "GET", &format!("/s/{}", link.token), &[], "");
+    assert_eq!(prompt.status, 200);
+    assert!(prompt.body_text().contains("Enter the password"));
+    let unlocked = raw_http_request(
+        addr,
+        "POST",
+        &format!("/s/{}", link.token),
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        &form_body("edit-secret"),
+    );
+    assert_eq!(unlocked.status, 303);
+    let cookie = cookie_pair(&set_cookie_value(&unlocked).unwrap());
+    let page = raw_http_request(
+        addr,
+        "GET",
+        &format!("/s/{}", link.token),
+        &[("Cookie", &cookie)],
+        "",
+    );
+    assert_eq!(page.status, 200);
+    assert!(page.body_text().contains("notes.md"));
+    server.shutdown();
+
+    // Extending expiry updates from the current clock, logs expense change,
+    // and reconciles the Funnel mount.
+    let sets_before_expiry = fake.set_calls().len();
+    let extended = {
+        let guard = store.lock().unwrap();
+        let updated = edit_link(
+            &fake,
+            &guard,
+            clock.as_ref(),
+            LINK_PORT,
+            &link.id,
+            EditLinkRequest {
+                label: Some("Renamed"),
+                expiry: ExpiryUpdate::Days(7),
+                password: PasswordUpdate::Keep,
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.expiry_days, Some(7));
+        assert_eq!(updated.expires_at, Some(1_800_000_000 + 7 * 86_400));
+        let events = link_log(&guard, &link.id).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].event, "expiry_changed");
+        updated
+    };
+    assert!(fake.set_calls().len() > sets_before_expiry);
+
+    // Expiry passes: live status turns Expired with the injected clock, the
+    // log remains readable, and reconciling removes the last active mount.
+    clock.advance(8 * 86_400);
+    assert_eq!(
+        link_status(&extended, clock.now_epoch_secs()),
+        LinkStatus::Expired
+    );
+    {
+        let guard = store.lock().unwrap();
+        assert_eq!(link_log(&guard, &link.id).unwrap().len(), 3);
+        sync_funnel(&fake, &guard, clock.as_ref(), LINK_PORT).unwrap();
+    }
+    assert_eq!(mount_proxy(&fake.config(), 10000), None);
+
+    // Extending an expired link re-activates it and restores the mount.
+    let reactivated = {
+        let guard = store.lock().unwrap();
+        let updated = edit_link(
+            &fake,
+            &guard,
+            clock.as_ref(),
+            LINK_PORT,
+            &link.id,
+            EditLinkRequest {
+                label: Some("Renamed"),
+                expiry: ExpiryUpdate::Days(1),
+                password: PasswordUpdate::Keep,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            link_status(&updated, clock.now_epoch_secs()),
+            LinkStatus::Active
+        );
+        updated
+    };
+    assert_eq!(
+        mount_proxy(&fake.config(), 10000).as_deref(),
+        Some("http://127.0.0.1:41234")
+    );
+    assert_eq!(reactivated.expiry_days, Some(1));
+
+    // Revoking logs `revoked`; repeating revoke does not duplicate it.
+    {
+        let guard = store.lock().unwrap();
+        let revoked = revoke_link(&fake, &guard, clock.as_ref(), LINK_PORT, &link.id).unwrap();
+        assert!(revoked.revoked);
+        assert_eq!(
+            link_status(&revoked, clock.now_epoch_secs()),
+            LinkStatus::Revoked
+        );
+        let last_event = link_log(&guard, &link.id).unwrap()[0].event.clone();
+        assert_eq!(last_event, "revoked");
+        revoke_link(&fake, &guard, clock.as_ref(), LINK_PORT, &link.id).unwrap();
+        assert_eq!(
+            link_log(&guard, &link.id)
+                .unwrap()
+                .iter()
+                .filter(|event| event.event == "revoked")
+                .count(),
+            1
+        );
+    }
+
+    // Editing a revoked link changes its fields and logs them but never
+    // un-revokes it.
+    {
+        let guard = store.lock().unwrap();
+        let still_revoked = edit_link(
+            &fake,
+            &guard,
+            clock.as_ref(),
+            LINK_PORT,
+            &link.id,
+            EditLinkRequest {
+                label: Some("Revoked rename"),
+                expiry: ExpiryUpdate::Days(7),
+                password: PasswordUpdate::Remove,
+            },
+        )
+        .unwrap();
+        assert!(still_revoked.revoked);
+        assert_eq!(
+            link_status(&still_revoked, clock.now_epoch_secs()),
+            LinkStatus::Revoked
+        );
+        assert_eq!(still_revoked.label.as_deref(), Some("Revoked rename"));
+        assert_eq!(still_revoked.password_hash, None);
+        let events = link_log(&guard, &link.id).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event == "expiry_changed")
+                .count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event == "password_set")
+                .count(),
+            2
+        );
+    }
+
+    // Clearing removes the link's log; later events log normally.
+    {
+        let guard = store.lock().unwrap();
+        clear_link_log(&guard, &link.id).unwrap();
+        assert!(link_log(&guard, &link.id).unwrap().is_empty());
+        edit_link(
+            &fake,
+            &guard,
+            clock.as_ref(),
+            LINK_PORT,
+            &link.id,
+            EditLinkRequest {
+                label: Some("Revoked rename"),
+                expiry: ExpiryUpdate::Keep,
+                password: PasswordUpdate::Set("again"),
+            },
+        )
+        .unwrap();
+        let events = link_log(&guard, &link.id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "password_set");
+    }
+
+    // Log and link state survive closing and reopening the SQLite store.
+    drop(store);
+    let reopened = Store::open(&temp.path().join("tailcloud.sqlite3")).unwrap();
+    let events = link_log(&reopened, &link.id).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, "password_set");
+    let stored = reopened.share_link_by_id(&link.id).unwrap().unwrap();
+    assert!(stored.revoked);
+    assert_eq!(stored.label.as_deref(), Some("Revoked rename"));
+}
+
+#[test]
+fn host_management_delete_removes_link_log_sessions_and_funnel_mount() {
+    let (_temp, store, folder) = setup_store("Documents");
+    fs::write(folder.join("a.txt"), b"alpha").unwrap();
+    fs::write(folder.join("b.txt"), b"beta").unwrap();
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = Arc::new(FixedClock::new(1_800_000_000));
+    let link_a = create_link(&fake, &store, clock.as_ref(), "a.txt", Some("A"), Some(7)).unwrap();
+    let link_b = create_link(&fake, &store, clock.as_ref(), "b.txt", Some("B"), Some(7)).unwrap();
+    {
+        let guard = store.lock().unwrap();
+        guard
+            .insert_link_session("session-hash", &link_a.id, 1_800_000_000, 1_800_003_600)
+            .unwrap();
+    }
+    let server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: spacious_disk_space(),
+        notifier: Arc::new(NoopNotifier),
+    })
+    .unwrap();
+    let addr = server.local_addr();
+    assert_eq!(
+        raw_http_request(addr, "GET", &format!("/s/{}", link_a.token), &[], "").status,
+        200
+    );
+
+    {
+        let guard = store.lock().unwrap();
+        delete_link(&fake, &guard, clock.as_ref(), LINK_PORT, &link_a.id).unwrap();
+        assert!(guard.share_link_by_id(&link_a.id).unwrap().is_none());
+        assert!(guard.link_session("session-hash").unwrap().is_none());
+        assert!(guard.link_events_for(&link_a.id).unwrap().is_empty());
+        assert!(matches!(
+            link_log(&guard, &link_a.id),
+            Err(LinkError::LinkNotFound(_))
+        ));
+    }
+    let gone = raw_http_request(addr, "GET", &format!("/s/{}", link_a.token), &[], "");
+    assert_eq!(gone.status, 404);
+    assert!(gone
+        .body_text()
+        .contains("This link is no longer available."));
+
+    // Deleting the last active link removes the Funnel mount.
+    assert_eq!(
+        mount_proxy(&fake.config(), 10000).as_deref(),
+        Some("http://127.0.0.1:41234")
+    );
+    let active_before = raw_http_request(addr, "GET", &format!("/s/{}", link_b.token), &[], "");
+    assert_eq!(active_before.status, 200);
+    {
+        let guard = store.lock().unwrap();
+        delete_link(&fake, &guard, clock.as_ref(), LINK_PORT, &link_b.id).unwrap();
+    }
+    assert_eq!(mount_proxy(&fake.config(), 10000), None);
+    assert_eq!(
+        raw_http_request(addr, "GET", &format!("/s/{}", link_b.token), &[], "").status,
+        404
+    );
+
+    // Deleting a revoked link removes its retained log too.
+    let _server_still_running = &server;
+    let link_c = {
+        let created =
+            create_link(&fake, &store, clock.as_ref(), "a.txt", Some("C"), Some(7)).unwrap();
+        let guard = store.lock().unwrap();
+        revoke_link(&fake, &guard, clock.as_ref(), LINK_PORT, &created.id).unwrap();
+        assert_eq!(link_log(&guard, &created.id).unwrap()[0].event, "revoked");
+        created
+    };
+    {
+        let guard = store.lock().unwrap();
+        delete_link(&fake, &guard, clock.as_ref(), LINK_PORT, &link_c.id).unwrap();
+        assert!(guard.link_events_for(&link_c.id).unwrap().is_empty());
+        assert!(matches!(
+            link_log(&guard, &link_c.id),
+            Err(LinkError::LinkNotFound(_))
+        ));
+    }
+    server.shutdown();
+}
+
+#[test]
+fn link_request_policy_persists_defaults_and_roundtrips_across_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let store_path = temp.path().join("tailcloud.sqlite3");
+    let store = Store::open(&store_path).unwrap();
+    let default = store.link_request_policy("documents").unwrap();
+    assert_eq!(default.shared_folder_id, "documents");
+    assert!(!default.requests_enabled);
+    assert_eq!(default.allowed_kinds, vec!["download".to_string()]);
+    assert_eq!(default.max_expiry_days, Some(7));
+    assert!(!default.password_required);
+
+    let custom = LinkRequestPolicy {
+        shared_folder_id: "documents".to_string(),
+        requests_enabled: true,
+        allowed_kinds: vec!["download".into(), "drop".into()],
+        max_expiry_days: None,
+        password_required: true,
+    };
+    store.set_link_request_policy(&custom).unwrap();
+    drop(store);
+    let reopened = Store::open(&store_path).unwrap();
+    assert_eq!(reopened.link_request_policy("documents").unwrap(), custom);
+    assert_eq!(
+        reopened.link_request_policy("other folder").unwrap(),
+        LinkRequestPolicy::default_for("other folder")
+    );
+}
+
+#[test]
+fn migration_from_v4_store_migrates_link_requests_without_resurrecting_deleted_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let store_path = temp.path().join("tailcloud.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&store_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE link_requests (
+                 id TEXT PRIMARY KEY,
+                 shared_folder_id TEXT NOT NULL,
+                 target TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 expiry_days INTEGER,
+                 password_set INTEGER NOT NULL DEFAULT 0,
+                 requested_by TEXT NOT NULL,
+                 token TEXT NOT NULL UNIQUE,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER,
+                 revoked INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE share_links (
+                 id TEXT PRIMARY KEY,
+                 token TEXT NOT NULL UNIQUE,
+                 kind TEXT NOT NULL,
+                 shared_folder_id TEXT NOT NULL,
+                 target TEXT NOT NULL,
+                 target_kind TEXT NOT NULL,
+                 label TEXT,
+                 expiry_days INTEGER,
+                 password_hash TEXT,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER,
+                 revoked INTEGER NOT NULL DEFAULT 0,
+                 revoked_at INTEGER
+             );
+             CREATE TABLE shared_folders (
+                 share_name TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 path TEXT NOT NULL
+             );
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE link_request_policies (
+                 shared_folder_id TEXT PRIMARY KEY,
+                 requests_enabled INTEGER NOT NULL DEFAULT 0,
+                 allowed_kinds TEXT NOT NULL DEFAULT 'download',
+                 max_expiry_days INTEGER,
+                 password_required INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE link_sessions (
+                 token_hash TEXT PRIMARY KEY,
+                 link_id TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO link_requests
+                 (id, shared_folder_id, target, kind, expiry_days, password_set,
+                  requested_by, token, created_at, expires_at, revoked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                "lr_legacy1",
+                "documents",
+                "Inbox",
+                "drop",
+                7,
+                1,
+                "alice@example.com",
+                "legacy-token-1234567890",
+                1_700_000_000_i64,
+                1_700_604_800_i64,
+                0,
+            ],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&store_path).unwrap();
+    let links = store.share_links_for("documents").unwrap();
+    assert_eq!(links.len(), 1);
+    let migrated = &links[0];
+    assert_eq!(migrated.id, "lr_legacy1");
+    assert_eq!(migrated.kind, KIND_DROP);
+    assert_eq!(migrated.target_kind, TARGET_KIND_FOLDER);
+    assert_eq!(migrated.requested_by.as_deref(), Some("alice@example.com"));
+    assert_eq!(
+        migrated.password_hash.as_deref(),
+        Some(tailcloud_core::store::LEGACY_PASSWORD_SENTINEL)
+    );
+    let events = link_log(&store, "lr_legacy1").unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, "created");
+    assert_eq!(events[0].name.as_deref(), Some("Inbox"));
+    assert_eq!(events[0].login_name.as_deref(), Some("alice@example.com"));
+    let requests = store.link_requests_for("alice@example.com").unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].password_set);
+
+    // Deleting the migrated link must not resurrect it on the next open.
+    store.delete_share_link("lr_legacy1").unwrap();
+    drop(store);
+    let reopened = Store::open(&store_path).unwrap();
+    assert!(reopened.share_links_for("documents").unwrap().is_empty());
+    assert!(reopened.link_events_for("lr_legacy1").unwrap().is_empty());
+}
+
+#[test]
+fn link_server_logs_downloads_zip_uploads_xff_interruptions_and_alerts() {
+    let (temp, store, folder) = setup_store("Documents");
+    fs::write(folder.join("notes.md"), b"hello world").unwrap();
+    let inbox = folder.join("Inbox");
+    fs::create_dir(&inbox).unwrap();
+    fs::write(inbox.join("a.txt"), b"alpha").unwrap();
+    fs::write(inbox.join("b.txt"), b"beta").unwrap();
+    let big_path = folder.join("big.bin");
+    {
+        let big = fs::File::create(&big_path).unwrap();
+        big.set_len(32 * 1024 * 1024).unwrap();
+    }
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = Arc::new(FixedClock::new(1_800_000_000));
+    let file_link = create_link(&fake, &store, clock.as_ref(), "notes.md", None, Some(7)).unwrap();
+    let zip_link = create_link(&fake, &store, clock.as_ref(), "Inbox", None, Some(7)).unwrap();
+    let big_link = create_link(&fake, &store, clock.as_ref(), "big.bin", None, Some(7)).unwrap();
+    let drop_link = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "Inbox",
+            label: None,
+            expiry_days: Some(7),
+            password: None,
+        },
+    )
+    .unwrap();
+    let notifier = FakeNotifier::new();
+    let server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: spacious_disk_space(),
+        notifier: Arc::new(notifier.clone()),
+    })
+    .unwrap();
+    let addr = server.local_addr();
+
+    // File download with multi-hop XFF and an ignored X-Real-IP.
+    let file_response = raw_http_request(
+        addr,
+        "GET",
+        &format!("/s/{}/f/notes.md", file_link.token),
+        &[
+            ("X-Forwarded-For", "203.0.113.9, 10.0.0.1"),
+            ("X-Real-IP", "198.51.100.7"),
+        ],
+        "",
+    );
+    assert_eq!(file_response.status, 200);
+    assert_eq!(file_response.body, b"hello world");
+    assert!(wait_until(Duration::from_secs(5), || {
+        store
+            .lock()
+            .unwrap()
+            .link_events_for(&file_link.id)
+            .unwrap()
+            .iter()
+            .any(|event| event.event == "download")
+    }));
+    {
+        let guard = store.lock().unwrap();
+        let download = guard
+            .link_events_for(&file_link.id)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event == "download")
+            .unwrap();
+        assert_eq!(download.name.as_deref(), Some("notes.md"));
+        assert_eq!(download.size_bytes, Some(11));
+        assert_eq!(download.completed, Some(true));
+        assert_eq!(download.recipient_ip.as_deref(), Some("203.0.113.9"));
+        assert_eq!(download.login_name, None);
+    }
+    assert!(wait_until(Duration::from_secs(5), || {
+        notifier.alerts().len() == 1
+    }));
+    assert_eq!(notifier.alerts()[0].0, "Share Link downloaded");
+
+    // Folder zip download without XFF falls back to loopback.
+    let zip_response =
+        raw_http_request(addr, "GET", &format!("/s/{}/zip", zip_link.token), &[], "");
+    assert_eq!(zip_response.status, 200);
+    assert_eq!(read_stored_zip(&zip_response.body).len(), 2);
+    assert!(wait_until(Duration::from_secs(5), || {
+        store
+            .lock()
+            .unwrap()
+            .link_events_for(&zip_link.id)
+            .unwrap()
+            .iter()
+            .any(|event| event.event == "download")
+    }));
+    {
+        let guard = store.lock().unwrap();
+        let download = guard
+            .link_events_for(&zip_link.id)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event == "download")
+            .unwrap();
+        assert_eq!(download.name.as_deref(), Some("Inbox"));
+        assert_eq!(download.size_bytes, Some(9));
+        assert_eq!(download.completed, Some(true));
+        assert_eq!(download.recipient_ip.as_deref(), Some("127.0.0.1"));
+    }
+
+    // Successful upload logs the sanitised name, size, recipient IP and true.
+    let upload = upload_request(
+        addr,
+        &drop_link.token,
+        "upload.txt",
+        b"12345",
+        &[("X-Forwarded-For", "203.0.113.20")],
+    );
+    assert_eq!(upload.status, 200, "{}", upload.body_text());
+    let events = store
+        .lock()
+        .unwrap()
+        .link_events_for(&drop_link.id)
+        .unwrap();
+    let upload_event = events
+        .iter()
+        .find(|event| event.event == "upload" && event.name.as_deref() == Some("upload.txt"))
+        .expect("upload event");
+    assert_eq!(upload_event.size_bytes, Some(5));
+    assert_eq!(upload_event.completed, Some(true));
+    assert_eq!(upload_event.recipient_ip.as_deref(), Some("203.0.113.20"));
+
+    // Interrupted upload logs completed=false with no final or temp file.
+    let partial = start_partial_upload(
+        addr,
+        &drop_link.token,
+        "partial.txt",
+        b"part",
+        b"-rest",
+        &[("X-Forwarded-For", "203.0.113.21")],
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        part_files(&inbox).len() == 1
+    }));
+    partial.abort();
+    assert!(wait_until(Duration::from_secs(10), || {
+        store
+            .lock()
+            .unwrap()
+            .link_events_for(&drop_link.id)
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event.event == "upload"
+                    && event.name.as_deref() == Some("partial.txt")
+                    && event.completed == Some(false)
+            })
+    }));
+    let interrupted = store
+        .lock()
+        .unwrap()
+        .link_events_for(&drop_link.id)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event == "upload" && event.name.as_deref() == Some("partial.txt"))
+        .unwrap();
+    assert_eq!(interrupted.completed, Some(false));
+    assert_eq!(interrupted.recipient_ip.as_deref(), Some("203.0.113.21"));
+    assert!(interrupted.size_bytes.unwrap_or(0) <= 4);
+    assert!(!inbox.join("partial.txt").exists());
+    assert!(wait_until(Duration::from_secs(10), || {
+        part_files(&inbox).is_empty()
+    }));
+
+    // Interrupted download logs completed=false on client disconnect.
+    let before_big_events = store
+        .lock()
+        .unwrap()
+        .link_events_for(&big_link.id)
+        .unwrap()
+        .len();
+    abort_download(addr, &big_link.token);
+    assert!(wait_until(Duration::from_secs(15), || {
+        store
+            .lock()
+            .unwrap()
+            .link_events_for(&big_link.id)
+            .unwrap()
+            .iter()
+            .any(|event| event.event == "download" && event.completed == Some(false))
+    }));
+    let big_events = store.lock().unwrap().link_events_for(&big_link.id).unwrap();
+    assert_eq!(big_events.len(), before_big_events + 1);
+    let interrupted_download = &big_events[0];
+    assert_eq!(interrupted_download.name.as_deref(), Some("big.bin"));
+    assert_eq!(interrupted_download.size_bytes, Some(32 * 1024 * 1024));
+    assert_eq!(interrupted_download.completed, Some(false));
+
+    // Alerts enabled at notification time: turning desktop alerts off
+    // silences new notifications while the activity is still logged.
+    let alerts_before = notifier.alerts().len();
+    assert!(alerts_before >= 2);
+    store.lock().unwrap().set_alerts_enabled(false).unwrap();
+    let quiet_download = raw_http_request(
+        addr,
+        "GET",
+        &format!("/s/{}/f/notes.md", file_link.token),
+        &[],
+        "",
+    );
+    assert_eq!(quiet_download.status, 200);
+    assert!(wait_until(Duration::from_secs(5), || {
+        store
+            .lock()
+            .unwrap()
+            .link_events_for(&file_link.id)
+            .unwrap()
+            .iter()
+            .filter(|event| event.event == "download")
+            .count()
+            >= 2
+    }));
+    assert_eq!(notifier.alerts().len(), alerts_before);
+    store.lock().unwrap().set_alerts_enabled(true).unwrap();
+    let loud_download = raw_http_request(
+        addr,
+        "GET",
+        &format!("/s/{}/f/notes.md", file_link.token),
+        &[],
+        "",
+    );
+    assert_eq!(loud_download.status, 200);
+    assert!(wait_until(Duration::from_secs(5), || {
+        notifier.alerts().len() == alerts_before + 1
+    }));
+    let _ = temp;
+    server.shutdown();
+}
+
+#[cfg(unix)]
+fn abort_download(addr: SocketAddr, token: &str) {
+    use std::os::unix::io::AsRawFd;
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let request =
+        format!("GET /s/{token}/f/big.bin HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut buffer = [0u8; 512];
+    let read = stream.read(&mut buffer).unwrap();
+    assert!(read > 0);
+    // Force an immediate TCP reset so the server sees the disconnect while
+    // the large response is still streaming.
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &linger as *const libc::linger as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+    drop(stream);
 }

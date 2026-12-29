@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { ShareLink } from "../lib/bridge";
 import {
+  formatActivityTime,
   formatLinkExpiry,
   linkTargetLabel,
   linkTitle,
+  liveLinkStatus,
   permissionLabel,
   statusBadgeClass,
   statusLabel,
@@ -11,41 +13,29 @@ import {
 
 interface LinksTabProps {
   links: ShareLink[];
+  nowSeconds: number;
   loading: boolean;
   error: string | null;
   onRetry: () => void;
   onCopy: (url: string) => Promise<void> | void;
-  onPassword: (link: ShareLink) => void;
+  onEdit: (link: ShareLink) => void;
+  onLog: (link: ShareLink) => void;
   onRevoke: (link: ShareLink) => void;
+  onDelete: (link: ShareLink) => void;
   onGoToContents: () => void;
 }
 
-const RESERVED_ROWS = [
-  {
-    title: "Edit label / expiry / password",
-    badge: "Later · #26",
-    sub: "Per-link activity log, desktop alerts, link deletion and clearing the log",
-  },
-  {
-    title: "Per-folder Link Request settings",
-    badge: "Later · #26",
-    sub: "Off by default; when enabled: Download only, max expiry 7 days, password not required",
-  },
-  {
-    title: "Client Link Requests & My requests",
-    badge: "Later · #27",
-    sub: "Allowed options only; granted links appear here with a LoginName-attributed log entry",
-  },
-];
-
 export function LinksTab({
   links,
+  nowSeconds,
   loading,
   error,
   onRetry,
   onCopy,
-  onPassword,
+  onEdit,
+  onLog,
   onRevoke,
+  onDelete,
   onGoToContents,
 }: LinksTabProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -122,28 +112,6 @@ export function LinksTab({
             link is active until it expires or you revoke it.
           </span>
         </div>
-        <section
-          className="section-block"
-          style={{ marginTop: 26, marginBottom: 0 }}
-          aria-label="Reserved for later tickets"
-        >
-          <div className="sect-head">
-            <h2>Reserved for later tickets</h2>
-            <span className="meta">NOT IN #23</span>
-          </div>
-          <div className="rows">
-            {RESERVED_ROWS.map((row) => (
-              <div className="row" key={row.title}>
-                <div className="r-main">
-                  <div className="r-title">
-                    {row.title} <span className="badge slice">{row.badge}</span>
-                  </div>
-                  <div className="r-sub">{row.sub}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
       </>
     );
   }
@@ -163,12 +131,14 @@ export function LinksTab({
             <th>Permission</th>
             <th className="num">Expiry</th>
             <th>Status</th>
+            <th>Last activity</th>
             <th className="num">Actions</th>
           </tr>
         </thead>
         <tbody>
           {links.map((link) => {
             const hasLabel = Boolean(link.label?.trim());
+            const status = liveLinkStatus(link, nowSeconds);
             return (
               <tr key={link.id}>
                 <td>
@@ -182,13 +152,25 @@ export function LinksTab({
                   {link.kind === "drop" ? (
                     <div className="r-sub">Untrusted uploads</div>
                   ) : null}
+                  {link.requestedBy ? (
+                    <div className="r-sub">Requested by {link.requestedBy}</div>
+                  ) : null}
                 </td>
                 <td>{permissionLabel(link.kind)}</td>
-                <td className="num">{formatLinkExpiry(link)}</td>
+                <td className="num">{formatLinkExpiry(link, nowSeconds)}</td>
                 <td>
-                  <span className={statusBadgeClass(link.status)}>
-                    {statusLabel(link.status)}
+                  <span className={statusBadgeClass(status)}>
+                    {statusLabel(status)}
                   </span>
+                </td>
+                <td>
+                  {link.lastActivityAt === null ? (
+                    <span className="muted">No activity yet</span>
+                  ) : (
+                    <span className="mono">
+                      {formatActivityTime(link.lastActivityAt)}
+                    </span>
+                  )}
                 </td>
                 <td className="num">
                   <span className="link-actions">
@@ -200,16 +182,21 @@ export function LinksTab({
                     >
                       {copiedId === link.id ? "Copied" : "Copy"}
                     </button>
-                    {link.status === "active" ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => onPassword(link)}
-                      >
-                        Password
-                      </button>
-                    ) : null}
-                    {link.status === "active" ? (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onEdit(link)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onLog(link)}
+                    >
+                      Log
+                    </button>
+                    {status !== "revoked" ? (
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
@@ -218,6 +205,13 @@ export function LinksTab({
                         Revoke
                       </button>
                     ) : null}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onDelete(link)}
+                    >
+                      Delete
+                    </button>
                   </span>
                 </td>
               </tr>

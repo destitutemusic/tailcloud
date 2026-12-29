@@ -1,4 +1,12 @@
-import type { LinkStatus, ShareLink } from "./bridge";
+import type { LinkEvent, LinkStatus, ShareLink } from "./bridge";
+
+/** Live status from revoked/expiresAt and the current clock, so expiry
+ *  transitions happen without another backend call. */
+export function liveLinkStatus(link: ShareLink, nowSeconds: number): LinkStatus {
+  if (link.revoked) return "revoked";
+  if (link.expiresAt !== null && link.expiresAt <= nowSeconds) return "expired";
+  return "active";
+}
 
 export function linkTargetLabel(link: ShareLink): string {
   if (link.targetKind === "folder" && !link.target.endsWith("/")) {
@@ -65,4 +73,79 @@ export function formatLinkExpiry(
 export function linkTitle(link: ShareLink): string {
   const label = link.label?.trim();
   return label ? label : linkTargetLabel(link);
+}
+
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+/** Same compact UTC timestamp style as the Host file table, e.g. `29 Dec, 03:33`. */
+export function formatDisplayTime(epochSeconds: number): string {
+  const date = new Date(epochSeconds * 1000);
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const month = MONTHS[date.getUTCMonth()];
+  const hours = String(date.getUTCHours()).padStart(2, "0");
+  const minutes = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${day} ${month}, ${hours}:${minutes}`;
+}
+
+export function formatActivityTime(lastActivityAt: number | null): string {
+  if (lastActivityAt === null) return "No activity yet";
+  return formatDisplayTime(lastActivityAt);
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return value >= 10
+    ? `${Math.round(value)} ${units[index]}`
+    : `${value.toFixed(1)} ${units[index]}`;
+}
+
+export function eventLabel(event: string): string {
+  switch (event) {
+    case "created":
+      return "Created";
+    case "password_set":
+      return "Password set";
+    case "expiry_changed":
+      return "Expiry changed";
+    case "revoked":
+      return "Revoked";
+    case "download":
+      return "Download";
+    case "upload":
+      return "Upload";
+    default:
+      return event;
+  }
+}
+
+export function completionLabel(completed: boolean | null): string {
+  if (completed === true) return "Completed";
+  if (completed === false) return "Not completed";
+  return "—";
+}
+
+export function eventSourceLabel(event: LinkEvent): string {
+  if (event.loginName) return event.loginName;
+  if (event.recipientIp) return event.recipientIp;
+  return "—";
 }
