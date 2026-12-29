@@ -6,6 +6,7 @@ import { DeleteEntryDialog } from "./components/DeleteEntryDialog";
 import { DevicesScreen } from "./components/DevicesScreen";
 import { HomeScreen } from "./components/HomeScreen";
 import { HostFolderScreen } from "./components/HostFolderScreen";
+import { LinkPasswordDialog } from "./components/LinkPasswordDialog";
 import { NewFolderDialog } from "./components/NewFolderDialog";
 import { PolicyStepScreen, type PolicyRequirement } from "./components/PolicyStepScreen";
 import { PortBusyScreen } from "./components/PortBusyScreen";
@@ -167,6 +168,9 @@ export default function App() {
   const [revokeTarget, setRevokeTarget] = useState<ShareLink | null>(null);
   const [revokePending, setRevokePending] = useState(false);
   const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [passwordTarget, setPasswordTarget] = useState<ShareLink | null>(null);
+  const [passwordPending, setPasswordPending] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
 
   // Client browsing over Taildrive.
   const [selectedHost, setSelectedHost] = useState<HostInfo | null>(null);
@@ -647,6 +651,8 @@ export default function App() {
     setShareTarget(null);
     setRevokeTarget(null);
     setRevokeError(null);
+    setPasswordTarget(null);
+    setPasswordError(null);
     setScreen("host-folder");
     if (tab === "contents") void refreshHostFolder(folder);
     void refreshHostFolderLinks(folder, true);
@@ -680,6 +686,26 @@ export default function App() {
       setRevokeError("Couldn't revoke the Share Link. Try again.");
     } finally {
       setRevokePending(false);
+    }
+  };
+
+  const handlePasswordRequest = (link: ShareLink) => {
+    setPasswordTarget(link);
+    setPasswordError(null);
+  };
+
+  const handlePasswordSubmit = async (password: string | null) => {
+    if (!passwordTarget || passwordPending) return;
+    setPasswordPending(true);
+    setPasswordError(null);
+    try {
+      await api.setShareLinkPassword(passwordTarget.id, password);
+      setPasswordTarget(null);
+      if (hostFolder) void refreshHostFolderLinks(hostFolder, false);
+    } catch {
+      setPasswordError("Couldn't update the password. Try again.");
+    } finally {
+      setPasswordPending(false);
     }
   };
 
@@ -1265,6 +1291,7 @@ export default function App() {
             onRetryLinks={() => void refreshHostFolderLinks(hostFolder, true)}
             onShare={handleOpenShare}
             onCopyLink={(url) => api.copyText(url)}
+            onPasswordLink={handlePasswordRequest}
             onRevokeLink={handleRevokeRequest}
             onGoToContents={() => handleHostFolderTabChange("contents")}
           />
@@ -1376,6 +1403,22 @@ export default function App() {
             }
           }}
           onConfirm={() => void handleRevokeConfirm()}
+        />
+      ) : null}
+
+      {passwordTarget ? (
+        <LinkPasswordDialog
+          link={passwordTarget}
+          pending={passwordPending}
+          error={passwordError}
+          onCancel={() => {
+            if (!passwordPending) {
+              setPasswordTarget(null);
+              setPasswordError(null);
+            }
+          }}
+          onSubmit={(password) => void handlePasswordSubmit(password)}
+          onRemove={() => void handlePasswordSubmit(null)}
         />
       ) : null}
 

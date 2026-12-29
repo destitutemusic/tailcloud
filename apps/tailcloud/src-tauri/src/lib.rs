@@ -34,9 +34,9 @@ use tailcloud_core::host::{
 };
 use tailcloud_core::links::{
     create_download_link, link_status, quit_warning, recipient_url, reconcile_funnel_at_startup,
-    remembered_funnel_hostname, remembered_funnel_port, revoke_link, start_link_server,
-    ActiveLinks, DownloadLinkRequest, LinkError, LinkServerConfig, RunningLinkServer,
-    StoreActiveLinks,
+    remembered_funnel_hostname, remembered_funnel_port, revoke_link, set_link_password,
+    start_link_server, ActiveLinks, DownloadLinkRequest, LinkError, LinkServerConfig,
+    RunningLinkServer, StoreActiveLinks,
 };
 use tailcloud_core::service::{
     start_host_service, HostServiceConfig, HostServiceStartError, RunningHostService,
@@ -174,6 +174,7 @@ pub struct ShareLinkDto {
     created_at: i64,
     expires_at: Option<i64>,
     revoked: bool,
+    password_set: bool,
     status: String,
     url: String,
 }
@@ -191,6 +192,7 @@ impl ShareLinkDto {
             created_at: link.created_at,
             expires_at: link.expires_at,
             revoked: link.revoked,
+            password_set: link.password_hash.is_some(),
             status: link_status(link, now).as_str().to_string(),
             url,
         }
@@ -682,6 +684,7 @@ fn map_link_error(err: LinkError) -> CommandError {
             CommandError::new("not_found", "That Share Link is no longer listed.")
         }
         LinkError::TokenGeneration(message) => CommandError::new("token_failed", message),
+        LinkError::PasswordHash(message) => CommandError::new("password_failed", message),
         LinkError::Io(err) => CommandError::new("io_error", err.to_string()),
     }
 }
@@ -896,6 +899,7 @@ fn create_share_link(
     target: String,
     label: Option<String>,
     expiry_days: Option<u32>,
+    password: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ShareLinkDto, CommandError> {
     let link_port = state.link_server.local_addr().port();
@@ -910,6 +914,7 @@ fn create_share_link(
             target: &target,
             label: label.as_deref(),
             expiry_days,
+            password: password.as_deref(),
         },
     )
     .map_err(map_link_error)?;
@@ -959,6 +964,19 @@ fn revoke_share_link(id: String, state: State<'_, AppState>) -> Result<ShareLink
         &id,
     )
     .map_err(map_link_error)?;
+    let now = state.clock.now_epoch_secs();
+    let url = link_url(&store, &link.token);
+    Ok(ShareLinkDto::from_link(&link, now, url))
+}
+
+#[tauri::command]
+fn set_share_link_password(
+    id: String,
+    password: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ShareLinkDto, CommandError> {
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    let link = set_link_password(&store, &id, password.as_deref()).map_err(map_link_error)?;
     let now = state.clock.now_epoch_secs();
     let url = link_url(&store, &link.token);
     Ok(ShareLinkDto::from_link(&link, now, url))
@@ -1348,6 +1366,7 @@ pub fn run() {
             create_share_link,
             list_share_links,
             revoke_share_link,
+            set_share_link_password,
             get_funnel_status,
             client_list_shares,
             client_list_folder,

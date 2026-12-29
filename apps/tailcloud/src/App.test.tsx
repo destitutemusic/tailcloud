@@ -111,6 +111,7 @@ function shareLink(overrides: Partial<ShareLink> = {}): ShareLink {
     createdAt: now,
     expiresAt: now + 6 * 86_400 + 12 * 3600,
     revoked: false,
+    passwordSet: false,
     status: "active",
     url: "https://host.example.ts.net:10000/s/token-one",
     ...overrides,
@@ -1719,7 +1720,7 @@ describe("Download Links: Share sheet, Links tab and Funnel step (#23)", () => {
     return screen.findByRole("dialog");
   }
 
-  it("opens the Share choice and the no-password Download Link form with default 7 days", async () => {
+  it("opens the Share choice and the Download Link form with default 7 days and an optional password", async () => {
     const user = userEvent.setup();
     let funnelCalls = 0;
     const choice = await openShareChoice(user, {
@@ -1779,7 +1780,11 @@ describe("Download Links: Share sheet, Links tab and Funnel step (#23)", () => {
     expect(
       within(form).getByRole("radio", { name: "Never" }),
     ).toBeInTheDocument();
-    expect(within(form).queryByText(/password/i)).not.toBeInTheDocument();
+    const passwordInput = within(form).getByLabelText("Password (optional)");
+    expect(passwordInput).toHaveAttribute("type", "password");
+    expect(passwordInput).toHaveValue("");
+    expect(passwordInput).toHaveAttribute("placeholder", "Leave blank for no password");
+    expect(passwordInput).toHaveAttribute("autocomplete", "new-password");
     expect(
       within(form).getByText("This link only works while this Host is online."),
     ).toBeInTheDocument();
@@ -1817,6 +1822,10 @@ describe("Download Links: Share sheet, Links tab and Funnel step (#23)", () => {
       "Q3 report for Alex",
     );
     await user.click(within(form).getByRole("radio", { name: "30 days" }));
+    await user.type(
+      within(form).getByLabelText("Password (optional)"),
+      "let me in",
+    );
     await user.click(within(form).getByRole("button", { name: "Create link" }));
 
     expect(await screen.findByText("Creating Share Link…")).toBeInTheDocument();
@@ -1825,6 +1834,7 @@ describe("Download Links: Share sheet, Links tab and Funnel step (#23)", () => {
       target: "Q3 report.pdf",
       label: "Q3 report for Alex",
       expiryDays: 30,
+      password: "let me in",
     });
 
     createDeferred.resolve(created);
@@ -1902,6 +1912,7 @@ describe("Download Links: Share sheet, Links tab and Funnel step (#23)", () => {
       target: "Q3 report.pdf",
       label: null,
       expiryDays: 7,
+      password: null,
     });
   });
 
@@ -2188,5 +2199,166 @@ describe("Download Links: Share sheet, Links tab and Funnel step (#23)", () => {
 
     await user.click(screen.getByRole("button", { name: "Go to Contents" }));
     expect(await screen.findByText("Q3 report.pdf")).toBeInTheDocument();
+  });
+});
+
+describe("Link protection: Share sheet password and Links tab password dialog (#24)", () => {
+  async function openLinksTab(
+    user: ReturnType<typeof userEvent.setup>,
+    handlers: Record<string, Handler>,
+  ) {
+    mockInvoke({
+      bootstrap: () =>
+        bootstrap({
+          startScreen: "home",
+          folders: [folder()],
+          tailscaleAvailable: true,
+          hostService: "running",
+        }),
+      list_host_folder: () => [
+        fileEntry({
+          name: "Q3 report.pdf",
+          size: 2516582,
+          modified: "27 Dec, 16:42",
+        }),
+      ],
+      ...handlers,
+    });
+    render(<App />);
+    const card = await screen.findByRole("article", { name: "Documents" });
+    await user.click(within(card).getByRole("button", { name: "Open" }));
+    await screen.findByRole("heading", { level: 1, name: "Documents" });
+    await user.click(await screen.findByRole("tab", { name: /Links/ }));
+  }
+
+  it("sets, changes and removes a link password from the Links tab with pending and failure states", async () => {
+    const user = userEvent.setup();
+    const linkA = shareLink({
+      id: "lnk-a",
+      label: "Alpha link",
+      target: "alpha.pdf",
+      passwordSet: false,
+    });
+    const linkB = shareLink({
+      id: "lnk-b",
+      label: "Beta link",
+      target: "Inbox",
+      targetKind: "folder",
+      expiryDays: null,
+      expiresAt: null,
+      passwordSet: true,
+    });
+    let linksResponse: ShareLink[] = [linkA, linkB];
+    const setDeferred = deferred<ShareLink>();
+    const calls: Array<{ id: string; password: string | null }> = [];
+    await openLinksTab(user, {
+      list_share_links: () => linksResponse,
+      set_share_link_password: (args) => {
+        const id = String(args?.id);
+        const password =
+          typeof args?.password === "string" ? args.password : null;
+        calls.push({ id, password });
+        if (id === "lnk-a") return setDeferred.promise;
+        if (password === "change-me") {
+          throw { code: "password_failed", message: "failed" };
+        }
+        return { ...linkB, passwordSet: password !== null };
+      },
+    });
+
+    expect(await screen.findByText("Alpha link")).toBeInTheDocument();
+    expect(screen.getAllByText("Password protected")).toHaveLength(1);
+    const table = screen.getByRole("table");
+    expect(
+      within(table).getAllByRole("button", { name: "Password" }),
+    ).toHaveLength(2);
+    const alphaRow = screen.getByText("Alpha link").closest("tr") as HTMLElement;
+    const betaRow = screen.getByText("Beta link").closest("tr") as HTMLElement;
+    expect(within(betaRow).getByText("Password protected")).toBeInTheDocument();
+    expect(
+      within(alphaRow).queryByText("Password protected"),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(alphaRow).getByRole("button", { name: "Password" }));
+    let dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: "Set password" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "Recipients must enter this password before viewing or downloading this Share Link.",
+      ),
+    ).toBeInTheDocument();
+    const setButton = within(dialog).getByRole("button", {
+      name: "Set password",
+    });
+    expect(setButton).toBeDisabled();
+    expect(
+      within(dialog).queryByRole("button", { name: "Remove password" }),
+    ).not.toBeInTheDocument();
+    const passwordInput = within(dialog).getByLabelText("Password");
+    expect(passwordInput).toHaveAttribute("type", "password");
+    await user.type(passwordInput, "first-pass");
+    expect(setButton).toBeEnabled();
+    await user.click(setButton);
+
+    expect(
+      await within(dialog).findByText("Updating password…"),
+    ).toBeInTheDocument();
+    expect(calls.at(-1)).toEqual({ id: "lnk-a", password: "first-pass" });
+    linksResponse = [{ ...linkA, passwordSet: true }, linkB];
+    setDeferred.resolve({ ...linkA, passwordSet: true });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(screen.getAllByText("Password protected")).toHaveLength(2),
+    );
+
+    const updatedBetaRow = screen
+      .getByText("Beta link")
+      .closest("tr") as HTMLElement;
+    await user.click(
+      within(updatedBetaRow).getByRole("button", { name: "Password" }),
+    );
+    dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: "Change password" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "This Share Link is password protected. Enter a new password or remove protection.",
+      ),
+    ).toBeInTheDocument();
+    const saveButton = within(dialog).getByRole("button", {
+      name: "Save password",
+    });
+    expect(saveButton).toBeDisabled();
+    const newPasswordInput = within(dialog).getByLabelText("New password");
+    expect(newPasswordInput).toHaveAttribute("value", "");
+    await user.type(newPasswordInput, "change-me");
+    await user.click(saveButton);
+    expect(
+      await within(dialog).findByText(
+        "Couldn't update the password. Try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(calls.at(-1)).toEqual({ id: "lnk-b", password: "change-me" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    linksResponse = [
+      { ...linkA, passwordSet: true },
+      { ...linkB, passwordSet: false },
+    ];
+    await user.click(
+      within(dialog).getByRole("button", { name: "Remove password" }),
+    );
+    expect(calls.at(-1)).toEqual({ id: "lnk-b", password: null });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(screen.getAllByText("Password protected")).toHaveLength(1),
+    );
   });
 });

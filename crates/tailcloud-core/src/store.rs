@@ -51,6 +51,13 @@ pub struct ShareLink {
     pub revoked_at: Option<i64>,
 }
 
+/// A live password-session cookie value, stored only as a hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSession {
+    pub link_id: String,
+    pub expires_at: i64,
+}
+
 /// Per-Shared-Folder policy for Client Link Requests. Requests are off by
 /// default; when enabled the defaults are Download only, max expiry 7 days,
 /// password not required.
@@ -200,8 +207,24 @@ impl Store {
                  revoked INTEGER NOT NULL DEFAULT 0,
                  revoked_at INTEGER
              );
-             PRAGMA user_version = 3;",
+             CREATE TABLE IF NOT EXISTS link_sessions (
+                 token_hash TEXT PRIMARY KEY,
+                 link_id TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             PRAGMA user_version = 4;",
         )?;
+        let has_password_hash = {
+            let mut statement = conn.prepare("PRAGMA table_info(share_links)")?;
+            let names = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            names.iter().any(|name| name == "password_hash")
+        };
+        if !has_password_hash {
+            conn.execute_batch("ALTER TABLE share_links ADD COLUMN password_hash TEXT;")?;
+        }
 
         Ok(Self { conn })
     }
@@ -529,7 +552,74 @@ impl Store {
              WHERE id = ?1",
             params![id, revoked_at],
         )?;
+        self.delete_link_sessions_for_link(id)?;
         Ok(true)
+    }
+
+    /// Replaces (or removes) a link's Argon2id password hash and invalidates
+    /// every existing password session for that link.
+    pub fn set_share_link_password(
+        &self,
+        id: &str,
+        password_hash: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE share_links SET password_hash = ?2 WHERE id = ?1",
+            params![id, password_hash],
+        )?;
+        if changed > 0 {
+            self.delete_link_sessions_for_link(id)?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn delete_link_sessions_for_link(&self, link_id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM link_sessions WHERE link_id = ?1",
+            params![link_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_link_session(
+        &self,
+        token_hash: &str,
+        link_id: &str,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM link_sessions WHERE expires_at <= ?1",
+            params![created_at],
+        )?;
+        self.conn.execute(
+            "INSERT INTO link_sessions (token_hash, link_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash, link_id, created_at, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn link_session(&self, token_hash: &str) -> Result<Option<LinkSession>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT link_id, expires_at FROM link_sessions WHERE token_hash = ?1")?;
+        let mut rows = statement.query(params![token_hash])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(LinkSession {
+                link_id: row.get(0)?,
+                expires_at: row.get(1)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_link_session(&self, token_hash: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM link_sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
     }
 
     pub fn delete_share_link(&self, id: &str) -> Result<bool, StoreError> {

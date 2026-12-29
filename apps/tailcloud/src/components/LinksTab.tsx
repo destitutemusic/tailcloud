@@ -15,6 +15,7 @@ interface LinksTabProps {
   error: string | null;
   onRetry: () => void;
   onCopy: (url: string) => Promise<void> | void;
+  onPassword: (link: ShareLink) => void;
   onRevoke: (link: ShareLink) => void;
   onGoToContents: () => void;
 }
@@ -43,6 +44,7 @@ export function LinksTab({
   error,
   onRetry,
   onCopy,
+  onPassword,
   onRevoke,
   onGoToContents,
 }: LinksTabProps) {
@@ -174,6 +176,9 @@ export function LinksTab({
                   {hasLabel ? (
                     <div className="r-sub">{linkTargetLabel(link)}</div>
                   ) : null}
+                  {link.passwordSet ? (
+                    <div className="r-sub">Password protected</div>
+                  ) : null}
                 </td>
                 <td>{permissionLabel(link.kind)}</td>
                 <td className="num">{formatLinkExpiry(link)}</td>
@@ -192,6 +197,15 @@ export function LinksTab({
                     >
                       {copiedId === link.id ? "Copied" : "Copy"}
                     </button>
+                    {link.status === "active" ? (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => onPassword(link)}
+                      >
+                        Password
+                      </button>
+                    ) : null}
                     {link.status === "active" ? (
                       <button
                         type="button"

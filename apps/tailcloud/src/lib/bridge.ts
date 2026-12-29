@@ -28,6 +28,7 @@ export interface ShareLink {
   createdAt: number;
   expiresAt: number | null;
   revoked: boolean;
+  passwordSet: boolean;
   status: LinkStatus;
   url: string;
 }
@@ -183,16 +184,20 @@ export const api = {
     target: string,
     label: string | null,
     expiryDays: number | null,
+    password: string | null,
   ) =>
     invoke<ShareLink>("create_share_link", {
       sharedFolderId,
       target,
       label,
       expiryDays,
+      password,
     }),
   listShareLinks: (sharedFolderId: string) =>
     invoke<ShareLink[]>("list_share_links", { sharedFolderId }),
   revokeShareLink: (id: string) =>
     invoke<ShareLink>("revoke_share_link", { id }),
+  setShareLinkPassword: (id: string, password: string | null) =>
+    invoke<ShareLink>("set_share_link_password", { id, password }),
   getFunnelStatus: () => invoke<FunnelStatus>("get_funnel_status"),
 };
