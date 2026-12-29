@@ -109,6 +109,11 @@ impl StubWebDav {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // Accepted sockets inherit nonblocking mode on
+                        // Windows; use blocking reads/writes like Unix.
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         let state = thread_state.clone();
                         std::thread::spawn(move || handle_connection(stream, state));
                     }

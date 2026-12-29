@@ -185,6 +185,7 @@ impl PipeServer {
                     .pop_front()
                     .expect("a scripted LocalAPI response");
                 file.write_all(&response.render()).unwrap();
+                file.flush().unwrap();
             }));
         }
         for _ in 0..count {
