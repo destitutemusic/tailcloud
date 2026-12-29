@@ -193,6 +193,20 @@ export const api = {
       expiryDays,
       password,
     }),
+  createDropLink: (
+    sharedFolderId: string,
+    target: string,
+    label: string | null,
+    expiryDays: number | null,
+    password: string | null,
+  ) =>
+    invoke<ShareLink>("create_drop_link", {
+      sharedFolderId,
+      target,
+      label,
+      expiryDays,
+      password,
+    }),
   listShareLinks: (sharedFolderId: string) =>
     invoke<ShareLink[]>("list_share_links", { sharedFolderId }),
   revokeShareLink: (id: string) =>

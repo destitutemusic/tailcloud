@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -19,7 +19,7 @@ use std::task::{Context, Poll};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::body::{to_bytes, Body};
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::Router;
@@ -32,7 +32,7 @@ use crate::clock::Clock;
 use crate::funnel::{sync_funnel, FunnelError, FunnelStateKind};
 use crate::service::{bind_listeners, BindError, RunningServer};
 use crate::store::{
-    ShareLink, Store, StoreError, KIND_DOWNLOAD, TARGET_KIND_FILE, TARGET_KIND_FOLDER,
+    ShareLink, Store, StoreError, KIND_DOWNLOAD, KIND_DROP, TARGET_KIND_FILE, TARGET_KIND_FOLDER,
 };
 use crate::tailscale::{TailscaleAdapter, TailscaleError, TailscaleStatus};
 
@@ -139,6 +139,7 @@ pub enum LinkError {
     FolderNotFound(String),
     TargetNotFound(String),
     InvalidTarget(String),
+    TargetNotFolder(String),
     InvalidExpiry(u32),
     LinkNotFound(String),
     TokenGeneration(String),
@@ -155,6 +156,9 @@ impl fmt::Display for LinkError {
             Self::FolderNotFound(id) => write!(f, "Shared Folder not found: {id}"),
             Self::TargetNotFound(path) => write!(f, "target not found: {path}"),
             Self::InvalidTarget(path) => write!(f, "invalid Share Link target: {path}"),
+            Self::TargetNotFolder(path) => {
+                write!(f, "Drop Links can only target a folder: {path}")
+            }
             Self::InvalidExpiry(days) => write!(f, "unsupported expiry: {days} days"),
             Self::LinkNotFound(id) => write!(f, "Share Link not found: {id}"),
             Self::TokenGeneration(message) => {
@@ -417,6 +421,29 @@ pub fn create_download_link(
     link_port: u16,
     request: DownloadLinkRequest<'_>,
 ) -> Result<ShareLink, LinkError> {
+    create_link_for_kind(tailscale, store, clock, link_port, request, KIND_DOWNLOAD)
+}
+
+/// Creates a Drop Link targeting a folder in a Shared Folder. The target must
+/// resolve to an existing directory inside the Shared Folder.
+pub fn create_drop_link(
+    tailscale: &dyn TailscaleAdapter,
+    store: &Store,
+    clock: &dyn Clock,
+    link_port: u16,
+    request: DownloadLinkRequest<'_>,
+) -> Result<ShareLink, LinkError> {
+    create_link_for_kind(tailscale, store, clock, link_port, request, KIND_DROP)
+}
+
+fn create_link_for_kind(
+    tailscale: &dyn TailscaleAdapter,
+    store: &Store,
+    clock: &dyn Clock,
+    link_port: u16,
+    request: DownloadLinkRequest<'_>,
+    kind: &str,
+) -> Result<ShareLink, LinkError> {
     validate_expiry(request.expiry_days)?;
 
     let folder = store
@@ -447,6 +474,9 @@ pub fn create_download_link(
     } else {
         return Err(LinkError::InvalidTarget(request.target.to_string()));
     };
+    if kind == KIND_DROP && target_kind != TARGET_KIND_FOLDER {
+        return Err(LinkError::TargetNotFolder(request.target.to_string()));
+    }
     let normalized_target = segments.join("/");
     let label = request
         .label
@@ -484,7 +514,7 @@ pub fn create_download_link(
     let link = ShareLink {
         id,
         token,
-        kind: KIND_DOWNLOAD.to_string(),
+        kind: kind.to_string(),
         shared_folder_id: folder.share_name.clone(),
         target: normalized_target,
         target_kind: target_kind.to_string(),
@@ -581,10 +611,99 @@ pub fn funnel_capability_present(status: &TailscaleStatus) -> bool {
 
 // ---- loopback link server ----------------------------------------------------------------------
 
+/// Disk capacity snapshot used for the Drop Link upload floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Injectable disk-space reader for the upload floor.
+pub trait DiskSpaceReader: Send + Sync {
+    fn read(&self, path: &Path) -> io::Result<DiskSpace>;
+}
+
+/// Real filesystem disk-space reader.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemDiskSpace;
+
+#[cfg(unix)]
+impl DiskSpaceReader for SystemDiskSpace {
+    fn read(&self, path: &Path) -> io::Result<DiskSpace> {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let block = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        Ok(DiskSpace {
+            total_bytes: (stat.f_blocks as u64).saturating_mul(block),
+            available_bytes: (stat.f_bavail as u64).saturating_mul(block),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl DiskSpaceReader for SystemDiskSpace {
+    fn read(&self, path: &Path) -> io::Result<DiskSpace> {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut available = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let ok =
+            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(DiskSpace {
+            total_bytes: total,
+            available_bytes: available,
+        })
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl DiskSpaceReader for SystemDiskSpace {
+    fn read(&self, _path: &Path) -> io::Result<DiskSpace> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "disk space reading is not available on this platform",
+        ))
+    }
+}
+
+/// Uploads are refused if free space would drop below the larger of 1 GiB or
+/// 5% of total disk capacity.
+pub fn required_free_floor(space: DiskSpace) -> u64 {
+    const ONE_GIB: u64 = 1024 * 1024 * 1024;
+    ONE_GIB.max(space.total_bytes / 20)
+}
+
 pub struct LinkServerConfig {
     pub bind_addr: SocketAddr,
     pub store: Arc<Mutex<Store>>,
     pub clock: Arc<dyn Clock>,
+    pub disk_space: Arc<dyn DiskSpaceReader>,
 }
 
 #[derive(Debug)]
@@ -692,6 +811,8 @@ struct LinkServerInner {
     store: Arc<Mutex<Store>>,
     clock: Arc<dyn Clock>,
     auth: Mutex<AuthState>,
+    disk_space: Arc<dyn DiskSpaceReader>,
+    uploads: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 pub struct RunningLinkServer {
@@ -724,13 +845,19 @@ pub fn start_link_server(
         .first()
         .copied()
         .unwrap_or(config.bind_addr);
+    if let Ok(store) = config.store.lock() {
+        let _ = cleanup_orphaned_upload_parts(&store);
+    }
     let inner = Arc::new(LinkServerInner {
         store: config.store,
         clock: config.clock,
         auth: Mutex::new(AuthState::default()),
+        disk_space: config.disk_space,
+        uploads: Arc::new(Mutex::new(HashMap::new())),
     });
     let router: Router = Router::new()
         .fallback(link_dispatch)
+        .layer(DefaultBodyLimit::disable())
         .with_state(inner.clone());
     let server = RunningServer::spawn(bound, router);
     Ok(RunningLinkServer {
@@ -771,14 +898,113 @@ fn base64_standard(bytes: &[u8]) -> String {
     out
 }
 
+const UPLOAD_SCRIPT: &str = r#"
+(function () {
+  var form = document.getElementById('upload-form');
+  var input = document.getElementById('file-input');
+  var rows = document.getElementById('upload-rows');
+  var errorBox = document.getElementById('upload-error');
+  var done = document.getElementById('done-btn');
+  if (!form || !input || !rows || !errorBox || !done) return;
+  var pending = 0;
+
+  function addRow(name) {
+    var row = document.createElement('div');
+    row.className = 'web-row';
+    var label = document.createElement('span');
+    label.className = 'w-name';
+    label.textContent = name;
+    var status = document.createElement('span');
+    status.className = 'w-size';
+    status.textContent = ' · Waiting';
+    row.appendChild(label);
+    row.appendChild(status);
+    rows.appendChild(row);
+    return status;
+  }
+
+  function showError(message) {
+    errorBox.textContent = message;
+    errorBox.hidden = false;
+  }
+
+  function finishOne() {
+    pending -= 1;
+    if (pending <= 0) {
+      pending = 0;
+      done.hidden = false;
+    }
+  }
+
+  input.addEventListener('change', function () {
+    errorBox.hidden = true;
+    rows.innerHTML = '';
+    var files = Array.prototype.slice.call(input.files || []);
+    if (!files.length) {
+      rows.hidden = true;
+      done.hidden = true;
+      return;
+    }
+    rows.hidden = false;
+    done.hidden = true;
+    pending = files.length;
+    files.forEach(function (file) {
+      var status = addRow(file.name);
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', form.action);
+      xhr.upload.onprogress = function (event) {
+        if (event.lengthComputable && event.total > 0) {
+          var pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
+          status.textContent = ' · ' + pct + '%';
+        }
+      };
+      xhr.onload = function () {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          status.textContent = ' · Uploaded';
+        } else {
+          var message = 'Upload failed. Try again.';
+          if (xhr.status === 401) {
+            message = 'This link needs a password. Refresh the page and enter it.';
+          } else if (xhr.status === 429) {
+            message = 'Too many uploads are running. Wait a moment and try again.';
+          } else {
+            try {
+              var body = JSON.parse(xhr.responseText);
+              if (body && typeof body.message === 'string') message = body.message;
+            } catch (ignored) {}
+          }
+          status.textContent = ' · Failed';
+          showError(message);
+        }
+        finishOne();
+      };
+      xhr.onerror = function () {
+        status.textContent = ' · Failed';
+        showError('Upload failed. Check your connection and try again.');
+        finishOne();
+      };
+      var data = new FormData();
+      data.append('files', file, file.name);
+      xhr.send(data);
+    });
+  });
+
+  done.addEventListener('click', function () {
+    window.location.href = window.location.pathname;
+  });
+})();
+"#;
+
 fn content_security_policy() -> &'static str {
     static POLICY: OnceLock<String> = OnceLock::new();
     POLICY
         .get_or_init(|| {
-            let digest = Sha256::digest(WEB_CSS.as_bytes());
+            let style_digest = Sha256::digest(WEB_CSS.as_bytes());
+            let script_digest = Sha256::digest(UPLOAD_SCRIPT.as_bytes());
             format!(
-                "default-src 'self'; style-src 'self' 'sha256-{}'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-                base64_standard(&digest)
+                "default-src 'self'; style-src 'self' 'sha256-{}'; script-src 'self' 'sha256-{}'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+                base64_standard(&style_digest),
+                base64_standard(&script_digest)
             )
         })
         .as_str()
@@ -828,6 +1054,24 @@ fn html_response(status: StatusCode, html: String) -> Response {
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     response
+}
+
+fn json_response(status: StatusCode, value: &serde_json::Value) -> Response {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+    let mut response = Response::new(Body::from(text));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+fn json_error(status: StatusCode, code: &str, message: &str) -> Response {
+    json_response(
+        status,
+        &serde_json::json!({ "error": code, "message": message }),
+    )
 }
 
 fn unavailable_page() -> Response {
@@ -937,6 +1181,12 @@ fn password_lockout_message(remaining_secs: i64) -> String {
     )
 }
 
+enum RequestBody {
+    None,
+    Buffered(Vec<u8>),
+    Stream(Request),
+}
+
 async fn link_dispatch(State(state): State<Arc<LinkServerInner>>, request: Request) -> Response {
     let method = request.method().clone();
     let raw_path = request.uri().path().to_string();
@@ -953,18 +1203,32 @@ async fn link_dispatch(State(state): State<Arc<LinkServerInner>>, request: Reque
             return with_security_headers(too_many_requests());
         }
     }
+    let is_upload_route = matches!(parse_link_route(&raw_path), Some(LinkRoute::Upload { .. }));
     let response = if method == Method::GET {
-        handle_link_request(&state, &raw_path, &method, &headers, None, now)
+        handle_link_request(&state, &raw_path, &method, &headers, RequestBody::None, now).await
+    } else if method == Method::POST && public_link_route && is_upload_route {
+        handle_link_request(
+            &state,
+            &raw_path,
+            &method,
+            &headers,
+            RequestBody::Stream(request),
+            now,
+        )
+        .await
     } else if method == Method::POST && public_link_route {
         match to_bytes(request.into_body(), 16 * 1024).await {
-            Ok(body) => handle_link_request(
-                &state,
-                &raw_path,
-                &method,
-                &headers,
-                Some(body.as_ref()),
-                now,
-            ),
+            Ok(body) => {
+                handle_link_request(
+                    &state,
+                    &raw_path,
+                    &method,
+                    &headers,
+                    RequestBody::Buffered(body.to_vec()),
+                    now,
+                )
+                .await
+            }
             Err(_) => plain_404(),
         }
     } else {
@@ -978,6 +1242,7 @@ enum LinkRoute {
     Page { token: String },
     Zip { token: String },
     File { token: String, path: Vec<String> },
+    Upload { token: String },
 }
 
 fn decode_segment(segment: &str) -> Option<String> {
@@ -1013,6 +1278,7 @@ fn parse_link_route(raw_path: &str) -> Option<LinkRoute> {
     match segments.len() {
         2 => Some(LinkRoute::Page { token }),
         3 if segments[2] == "zip" => Some(LinkRoute::Zip { token }),
+        3 if segments[2] == "u" => Some(LinkRoute::Upload { token }),
         4.. if segments[2] == "f" => {
             let mut path = Vec::new();
             for raw in &segments[3..] {
@@ -1027,21 +1293,22 @@ fn parse_link_route(raw_path: &str) -> Option<LinkRoute> {
     }
 }
 
-fn handle_link_request(
+async fn handle_link_request(
     state: &LinkServerInner,
     raw_path: &str,
     method: &Method,
     headers: &HeaderMap,
-    body: Option<&[u8]>,
+    body: RequestBody,
     now: i64,
 ) -> Response {
     let Some(route) = parse_link_route(raw_path) else {
         return plain_404();
     };
     let token = match &route {
-        LinkRoute::Page { token } | LinkRoute::Zip { token } | LinkRoute::File { token, .. } => {
-            token.clone()
-        }
+        LinkRoute::Page { token }
+        | LinkRoute::Zip { token }
+        | LinkRoute::File { token, .. }
+        | LinkRoute::Upload { token } => token.clone(),
     };
     let link = {
         let store = match state.store.lock() {
@@ -1054,8 +1321,24 @@ fn handle_link_request(
             Err(_) => return plain_404(),
         }
     };
-    if link.kind != KIND_DOWNLOAD || link_status(&link, now) != LinkStatus::Active {
+    if (link.kind != KIND_DOWNLOAD && link.kind != KIND_DROP)
+        || link_status(&link, now) != LinkStatus::Active
+    {
         return unavailable_page();
+    }
+    let is_upload = matches!(&route, LinkRoute::Upload { .. });
+    match &route {
+        LinkRoute::Page { .. } => {}
+        LinkRoute::File { .. } | LinkRoute::Zip { .. } => {
+            if link.kind != KIND_DOWNLOAD {
+                return plain_404();
+            }
+        }
+        LinkRoute::Upload { .. } => {
+            if link.kind != KIND_DROP || *method != Method::POST {
+                return plain_404();
+            }
+        }
     }
 
     let ip = recipient_ip(headers);
@@ -1068,9 +1351,15 @@ fn handle_link_request(
             valid_session(&store, headers, &link, now)
         };
         if has_session {
-            if *method == Method::POST {
+            if *method == Method::POST && !is_upload {
                 return redirect_with_cookie(raw_path, None);
             }
+        } else if is_upload {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "password_required",
+                "Enter the password before uploading.",
+            );
         } else {
             let locked = {
                 let mut auth = state.auth.lock().unwrap_or_else(|err| err.into_inner());
@@ -1086,7 +1375,11 @@ fn handle_link_request(
                 );
             }
             if *method == Method::POST {
-                let password = parse_password_form(body.unwrap_or(&[]));
+                let body_bytes = match &body {
+                    RequestBody::Buffered(bytes) => bytes.as_slice(),
+                    _ => &[],
+                };
+                let password = parse_password_form(body_bytes);
                 if verify_link_password(&password, password_hash) {
                     {
                         let mut auth = state.auth.lock().unwrap_or_else(|err| err.into_inner());
@@ -1131,8 +1424,15 @@ fn handle_link_request(
             }
             return html_response(StatusCode::OK, render_password_prompt_page(raw_path, None));
         }
-    } else if *method == Method::POST {
+    } else if *method == Method::POST && !is_upload {
         return redirect_with_cookie(raw_path, None);
+    }
+
+    if is_upload {
+        let RequestBody::Stream(request) = body else {
+            return plain_404();
+        };
+        return handle_upload(state, request, &link).await;
     }
 
     let folder = {
@@ -1165,6 +1465,22 @@ fn handle_link_request(
     };
 
     match route {
+        LinkRoute::Page { .. } if link.kind == KIND_DROP => {
+            if !fs::metadata(&target_path)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false)
+            {
+                return unavailable_page();
+            }
+            let folder_name = target_segments
+                .last()
+                .cloned()
+                .unwrap_or_else(|| link.target.clone());
+            html_response(
+                StatusCode::OK,
+                render_drop_upload_page(&folder_name, &link.token),
+            )
+        }
         LinkRoute::Page { .. } => match link.target_kind.as_str() {
             TARGET_KIND_FILE => {
                 let metadata = match fs::metadata(&target_path) {
@@ -1263,7 +1579,418 @@ fn handle_link_request(
                 .unwrap_or_else(|| "download".to_string());
             serve_zip(&display_name, entries)
         }
+        LinkRoute::Upload { .. } => plain_404(),
     }
+}
+
+// ---- Drop Link uploads -------------------------------------------------------------------------
+
+const MAX_UPLOADS_PER_LINK: usize = 4;
+pub const UPLOAD_PART_PREFIX: &str = ".tailcloud-upload-";
+pub const UPLOAD_PART_SUFFIX: &str = ".part";
+const MAX_UPLOAD_FILENAME_BYTES: usize = 255;
+
+#[derive(Debug)]
+enum UploadError {
+    InvalidName(&'static str),
+    DiskFull,
+    DiskUnavailable,
+    TooManyUploads,
+    Interrupted,
+    Io(io::Error),
+}
+
+impl From<io::Error> for UploadError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+fn upload_error_response(err: UploadError) -> Response {
+    match err {
+        UploadError::InvalidName(message) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_filename", message)
+        }
+        UploadError::DiskFull => json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "disk_full",
+            "Not enough free disk space on the Host.",
+        ),
+        UploadError::DiskUnavailable => json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "disk_unavailable",
+            "Couldn't check free disk space on the Host.",
+        ),
+        UploadError::TooManyUploads => json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_uploads",
+            "At most 4 uploads can run at once for this link. Try again.",
+        ),
+        UploadError::Interrupted => json_error(
+            StatusCode::BAD_REQUEST,
+            "upload_interrupted",
+            "The upload was interrupted. Try again.",
+        ),
+        UploadError::Io(err) => {
+            let _ = err.kind();
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "upload_failed",
+                "Couldn't save that file. Try again.",
+            )
+        }
+    }
+}
+
+pub fn is_upload_part_filename(name: &str) -> bool {
+    name.starts_with(UPLOAD_PART_PREFIX)
+        && name.ends_with(UPLOAD_PART_SUFFIX)
+        && name.len() > UPLOAD_PART_PREFIX.len() + UPLOAD_PART_SUFFIX.len()
+}
+
+fn sanitize_upload_filename(raw: &str) -> Result<String, UploadError> {
+    if raw.is_empty()
+        || raw.trim().is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.len() > MAX_UPLOAD_FILENAME_BYTES
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.chars().any(|ch| ch.is_control())
+    {
+        return Err(UploadError::InvalidName(
+            "That file name isn't allowed. Remove path separators and control characters.",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn collision_name(name: &str, index: u32) -> String {
+    let path = Path::new(name);
+    match (
+        path.file_stem().and_then(|stem| stem.to_str()),
+        path.extension().and_then(|ext| ext.to_str()),
+    ) {
+        (Some(stem), Some(extension)) if !extension.is_empty() => {
+            format!("{stem} ({index}).{extension}")
+        }
+        _ => format!("{name} ({index})"),
+    }
+}
+
+struct UploadPermit {
+    uploads: Arc<Mutex<HashMap<String, usize>>>,
+    link_id: String,
+}
+
+impl Drop for UploadPermit {
+    fn drop(&mut self) {
+        let mut uploads = self.uploads.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(count) = uploads.get_mut(&self.link_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                uploads.remove(&self.link_id);
+            }
+        }
+    }
+}
+
+fn acquire_upload_permit(
+    state: &LinkServerInner,
+    link_id: &str,
+) -> Result<UploadPermit, UploadError> {
+    let mut uploads = state.uploads.lock().unwrap_or_else(|err| err.into_inner());
+    let count = uploads.entry(link_id.to_string()).or_insert(0);
+    if *count >= MAX_UPLOADS_PER_LINK {
+        return Err(UploadError::TooManyUploads);
+    }
+    *count += 1;
+    Ok(UploadPermit {
+        uploads: state.uploads.clone(),
+        link_id: link_id.to_string(),
+    })
+}
+
+struct PartFileGuard {
+    temp_path: PathBuf,
+    file: Option<File>,
+    size: u64,
+    committed: bool,
+}
+
+impl PartFileGuard {
+    fn create(target_dir: &Path) -> Result<Self, UploadError> {
+        for _ in 0..8 {
+            let mut random = [0u8; 12];
+            getrandom::fill(&mut random)
+                .map_err(|err| UploadError::Io(io::Error::other(err.to_string())))?;
+            let suffix = base64url_no_pad(&random);
+            let name = format!("{UPLOAD_PART_PREFIX}{suffix}{UPLOAD_PART_SUFFIX}");
+            let temp_path = target_dir.join(name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        temp_path,
+                        file: Some(file),
+                        size: 0,
+                        committed: false,
+                    })
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(UploadError::Io(err)),
+            }
+        }
+        Err(UploadError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a temporary upload file",
+        )))
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), UploadError> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| UploadError::Io(io::Error::other("upload file closed")))?;
+        file.write_all(chunk)?;
+        self.size = self.size.saturating_add(chunk.len() as u64);
+        Ok(())
+    }
+
+    fn finalize(
+        mut self,
+        target_dir: &Path,
+        requested_name: &str,
+    ) -> Result<(String, u64), UploadError> {
+        if let Some(mut file) = self.file.take() {
+            file.flush()?;
+        }
+        let mut index = 0u32;
+        loop {
+            let candidate = if index == 0 {
+                requested_name.to_string()
+            } else {
+                collision_name(requested_name, index)
+            };
+            let final_path = target_dir.join(&candidate);
+            match fs::hard_link(&self.temp_path, &final_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&self.temp_path);
+                    self.committed = true;
+                    return Ok((candidate, self.size));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    index = index.saturating_add(1);
+                    if index > 10_000 {
+                        return Err(UploadError::Io(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "too many files with the same name",
+                        )));
+                    }
+                }
+                Err(err) => return Err(UploadError::Io(err)),
+            }
+        }
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+fn remove_parts_in_dir(dir: &Path) -> usize {
+    let mut removed = 0;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            removed += remove_parts_in_dir(&entry.path());
+        } else if file_type.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_upload_part_filename(&name) && fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Removes orphaned TailCloud upload `.part` files from every Shared Folder.
+/// Only files matching `.tailcloud-upload-*.part` are touched; user files
+/// (including other `.part` files) are left alone.
+pub fn cleanup_orphaned_upload_parts(store: &Store) -> usize {
+    let Ok(folders) = store.shared_folders() else {
+        return 0;
+    };
+    folders
+        .iter()
+        .map(|folder| remove_parts_in_dir(Path::new(&folder.path)))
+        .sum()
+}
+
+async fn handle_upload(state: &LinkServerInner, request: Request, link: &ShareLink) -> Response {
+    let target_dir = {
+        let store = match state.store.lock() {
+            Ok(store) => store,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "upload_failed",
+                    "Couldn't save that file. Try again.",
+                );
+            }
+        };
+        let Some(folder) = store.shared_folders().ok().and_then(|folders| {
+            folders
+                .into_iter()
+                .find(|f| f.share_name == link.shared_folder_id)
+        }) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "This Drop Link is no longer available.",
+            );
+        };
+        let Ok(root) = fs::canonicalize(&folder.path) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "This Drop Link is no longer available.",
+            );
+        };
+        let Some(segments) = target_segments_from_link(&link.target) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "This Drop Link is no longer available.",
+            );
+        };
+        let Ok(target) = resolve_existing_under(&root, &segments) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "This Drop Link is no longer available.",
+            );
+        };
+        if !fs::metadata(&target)
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "This Drop Link is no longer available.",
+            );
+        }
+        target
+    };
+
+    let mut multipart = match Multipart::from_request(request, &()).await {
+        Ok(multipart) => multipart,
+        Err(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Send files as multipart form data.",
+            );
+        }
+    };
+
+    let mut uploaded: Vec<serde_json::Value> = Vec::new();
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "upload_interrupted",
+                    "The upload was interrupted. Try again.",
+                );
+            }
+        };
+        let mut field = field;
+        let Some(file_name) = field.file_name().map(str::to_string) else {
+            while let Ok(Some(_)) = field.chunk().await {}
+            continue;
+        };
+        if file_name.is_empty() {
+            while let Ok(Some(_)) = field.chunk().await {}
+            continue;
+        }
+        let clean_name = match sanitize_upload_filename(&file_name) {
+            Ok(name) => name,
+            Err(err) => return upload_error_response(err),
+        };
+        let _permit = match acquire_upload_permit(state, &link.id) {
+            Ok(permit) => permit,
+            Err(err) => return upload_error_response(err),
+        };
+        let space = match state.disk_space.read(&target_dir) {
+            Ok(space) => space,
+            Err(_) => return upload_error_response(UploadError::DiskUnavailable),
+        };
+        let floor = required_free_floor(space);
+        if space.available_bytes < floor {
+            return upload_error_response(UploadError::DiskFull);
+        }
+        let mut guard = match PartFileGuard::create(&target_dir) {
+            Ok(guard) => guard,
+            Err(err) => return upload_error_response(err),
+        };
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    let projected = space
+                        .available_bytes
+                        .saturating_sub(guard.size().saturating_add(chunk.len() as u64));
+                    if projected < floor {
+                        return upload_error_response(UploadError::DiskFull);
+                    }
+                    if let Err(err) = guard.write_chunk(&chunk) {
+                        return upload_error_response(err);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return upload_error_response(UploadError::Interrupted),
+            }
+        }
+        let (stored_as, size) = match guard.finalize(&target_dir, &clean_name) {
+            Ok(result) => result,
+            Err(err) => return upload_error_response(err),
+        };
+        uploaded.push(serde_json::json!({
+            "name": clean_name,
+            "storedAs": stored_as,
+            "size": size,
+        }));
+    }
+
+    if uploaded.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "no_files",
+            "Choose at least one file to upload.",
+        );
+    }
+    json_response(StatusCode::OK, &serde_json::json!({ "files": uploaded }))
 }
 
 fn serve_file(path: &Path, download_name: &str) -> Response {
@@ -1711,6 +2438,8 @@ body{background:#F4F1EA;color:#16211F;font-family:system-ui,-apple-system,sans-s
 .web-label{font-family:ui-monospace,monospace;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#5C6763}
 .web-input{height:38px;width:100%;padding:0 12px;border:1px solid #16211F;border-radius:4px;background:#FBF9F4;color:#16211F;font-family:system-ui,-apple-system,sans-serif;font-size:14px}
 .web-form .web-btn{align-self:flex-start;font-family:system-ui,-apple-system,sans-serif;cursor:pointer}
+.web-file{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+[hidden]{display:none !important}
 "#;
 
 fn render_page(title: &str, inner: &str) -> String {
@@ -1776,6 +2505,19 @@ fn render_password_prompt_page(action_path: &str, message: Option<&str>) -> Stri
         action = html_escape(action_path),
     );
     render_page("TailCloud", &inner)
+}
+
+fn render_drop_upload_page(folder_name: &str, token: &str) -> String {
+    let action = format!("/s/{}/u", html_escape(token));
+    let inner = format!(
+        "<h1 id=\"page-title\">Upload files to {folder}</h1>\n<div class=\"web-sub\">Choose files to send. You cannot see what is already in this folder.</div>\n<div class=\"web-alert\">Uploads are untrusted and are not antivirus-scanned in v1.</div>\n<form id=\"upload-form\" class=\"web-form\" method=\"post\" action=\"{action}\" enctype=\"multipart/form-data\">\n<input id=\"file-input\" class=\"web-file\" type=\"file\" name=\"files\" multiple>\n<label class=\"web-btn\" for=\"file-input\">Choose files</label>\n</form>\n<div id=\"upload-rows\" class=\"web-list\" hidden></div>\n<div id=\"upload-error\" class=\"web-alert\" role=\"alert\" hidden></div>\n<button type=\"button\" id=\"done-btn\" class=\"web-btn\" hidden>Done</button>\n<div class=\"web-foot\">Files keep their names; an existing name becomes name (1).ext. Uploads are refused if free disk would drop below 1 GB or 5%, and at most 4 uploads run at once.</div>\n<script>{UPLOAD_SCRIPT}</script>",
+        folder = html_escape(folder_name),
+        action = action,
+    );
+    render_page(
+        &format!("Upload files to {folder_name} · TailCloud"),
+        &inner,
+    )
 }
 
 fn render_unavailable_page() -> String {

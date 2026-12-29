@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::HeaderMap;
 use serde_json::{json, Value};
@@ -14,12 +14,14 @@ use tailcloud_core::funnel::{
     funnel_command, funnel_status, sync_funnel, FunnelError, FunnelStateKind, FUNNEL_PORTS,
 };
 use tailcloud_core::links::{
-    create_download_link, format_size, link_status, quit_warning, recipient_ip, recipient_url,
-    reconcile_funnel_at_startup, revoke_link, set_link_password, start_link_server,
+    create_download_link, create_drop_link, format_size, is_upload_part_filename, link_status,
+    quit_warning, recipient_ip, recipient_url, reconcile_funnel_at_startup, required_free_floor,
+    revoke_link, set_link_password, start_link_server, DiskSpace, DiskSpaceReader,
     DownloadLinkRequest, LinkError, LinkServerConfig, LinkStatus, StoreActiveLinks,
+    UPLOAD_PART_PREFIX, UPLOAD_PART_SUFFIX,
 };
 use tailcloud_core::store::{
-    ShareLink, SharedFolder, Store, KIND_DOWNLOAD, TARGET_KIND_FILE, TARGET_KIND_FOLDER,
+    ShareLink, SharedFolder, Store, KIND_DOWNLOAD, KIND_DROP, TARGET_KIND_FILE, TARGET_KIND_FOLDER,
 };
 use tailcloud_core::tailscale::{
     ServeConfigSnapshot, TailscaleAdapter, TailscaleError, TailscaleStatus,
@@ -27,6 +29,35 @@ use tailcloud_core::tailscale::{
 
 const LINK_PORT: u16 = 41234;
 const HOST_DNS: &str = "host.example.ts.net";
+
+struct TestDiskSpace {
+    space: Mutex<DiskSpace>,
+}
+
+impl TestDiskSpace {
+    fn new(space: DiskSpace) -> Self {
+        Self {
+            space: Mutex::new(space),
+        }
+    }
+
+    fn set(&self, space: DiskSpace) {
+        *self.space.lock().unwrap() = space;
+    }
+}
+
+impl DiskSpaceReader for TestDiskSpace {
+    fn read(&self, _path: &Path) -> io::Result<DiskSpace> {
+        Ok(*self.space.lock().unwrap())
+    }
+}
+
+fn spacious_disk_space() -> Arc<dyn DiskSpaceReader> {
+    Arc::new(TestDiskSpace::new(DiskSpace {
+        total_bytes: 1_000_000_000_000,
+        available_bytes: 900_000_000_000,
+    }))
+}
 
 struct FakeFunnel {
     status: Mutex<Option<TailscaleStatus>>,
@@ -302,12 +333,22 @@ fn raw_http_request(
     headers: &[(&str, &str)],
     body: &str,
 ) -> HttpResponse {
+    raw_http_request_bytes(addr, method, path, headers, body.as_bytes())
+}
+
+fn raw_http_request_bytes(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> HttpResponse {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
+        .set_write_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -317,12 +358,140 @@ fn raw_http_request(
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
-    request.push_str(body);
     stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
     stream.flush().unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
     parse_raw_http_response(&raw)
+}
+
+fn multipart_body(boundary: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (filename, content) in parts {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(content);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+const TEST_BOUNDARY: &str = "----tailcloud-test-boundary";
+
+fn upload_request(
+    addr: SocketAddr,
+    token: &str,
+    filename: &str,
+    content: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> HttpResponse {
+    upload_multiple_request(addr, token, &[(filename, content)], extra_headers)
+}
+
+fn upload_multiple_request(
+    addr: SocketAddr,
+    token: &str,
+    parts: &[(&str, &[u8])],
+    extra_headers: &[(&str, &str)],
+) -> HttpResponse {
+    let body = multipart_body(TEST_BOUNDARY, parts);
+    let content_type = format!("multipart/form-data; boundary={TEST_BOUNDARY}");
+    let mut headers = vec![("Content-Type", content_type.as_str())];
+    headers.extend_from_slice(extra_headers);
+    raw_http_request_bytes(addr, "POST", &format!("/s/{token}/u"), &headers, &body)
+}
+
+struct PartialUpload {
+    stream: TcpStream,
+    remaining: Vec<u8>,
+}
+
+impl PartialUpload {
+    fn finish(mut self) -> HttpResponse {
+        self.stream.write_all(&self.remaining).unwrap();
+        self.stream.flush().unwrap();
+        let mut raw = Vec::new();
+        self.stream.read_to_end(&mut raw).unwrap();
+        parse_raw_http_response(&raw)
+    }
+
+    fn abort(self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+fn start_partial_upload(
+    addr: SocketAddr,
+    token: &str,
+    filename: &str,
+    partial: &[u8],
+    rest: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> PartialUpload {
+    let prefix = format!(
+        "--{TEST_BOUNDARY}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    );
+    let mut full_body = Vec::new();
+    full_body.extend_from_slice(prefix.as_bytes());
+    full_body.extend_from_slice(partial);
+    full_body.extend_from_slice(rest);
+    full_body.extend_from_slice(format!("\r\n--{TEST_BOUNDARY}--\r\n").as_bytes());
+    let split_at = prefix.len() + partial.len();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut request = format!(
+        "POST /s/{token}/u HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary={TEST_BOUNDARY}\r\nContent-Length: {}\r\n",
+        full_body.len()
+    );
+    for (name, value) in extra_headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(&full_body[..split_at]).unwrap();
+    stream.flush().unwrap();
+    PartialUpload {
+        stream,
+        remaining: full_body[split_at..].to_vec(),
+    }
+}
+
+fn part_files(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(is_upload_part_filename)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    condition()
 }
 
 fn parse_raw_http_response(raw: &[u8]) -> HttpResponse {
@@ -1064,6 +1233,7 @@ fn link_server_routes_pages_streaming_zip_headers_and_confinement() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         store: store.clone(),
         clock: clock.clone(),
+        disk_space: spacious_disk_space(),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -1417,6 +1587,7 @@ fn link_server_password_prompt_cookie_sessions_file_zip_and_invalidation() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         store: store.clone(),
         clock: clock.clone(),
+        disk_space: spacious_disk_space(),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -1773,6 +1944,7 @@ fn password_lockout_is_per_link_and_xff_ip_and_doubles_to_cap() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         store: store.clone(),
         clock: clock.clone(),
+        disk_space: spacious_disk_space(),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -1962,6 +2134,7 @@ fn rate_limit_is_token_bucket_60_per_minute_burst_30_per_xff_ip() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         store: store.clone(),
         clock: clock.clone(),
+        disk_space: spacious_disk_space(),
     })
     .unwrap();
     let addr = server.local_addr();
@@ -2072,6 +2245,830 @@ fn rate_limit_is_token_bucket_60_per_minute_burst_30_per_xff_ip() {
     );
     assert_eq!(fallback_limited.status, 429);
     assert_security_headers(&fallback_limited);
+
+    server.shutdown();
+}
+
+#[test]
+fn drop_link_creation_requires_folder_target_and_reuses_password_funnel_model() {
+    let (_temp, store, folder) = setup_store("Documents");
+    fs::write(folder.join("notes.md"), b"hello").unwrap();
+    fs::create_dir(folder.join("Inbox")).unwrap();
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = FixedClock::new(1_800_000_000);
+
+    let drop = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        &clock,
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "Inbox",
+            label: Some("Send files"),
+            expiry_days: Some(7),
+            password: Some("drop-secret"),
+        },
+    )
+    .unwrap();
+    assert_eq!(drop.kind, KIND_DROP);
+    assert_eq!(drop.target, "Inbox");
+    assert_eq!(drop.target_kind, TARGET_KIND_FOLDER);
+    assert_eq!(drop.label.as_deref(), Some("Send files"));
+    assert_eq!(drop.expires_at, Some(1_800_000_000 + 7 * 86_400));
+    let hash = drop.password_hash.as_deref().unwrap();
+    assert!(hash.starts_with("$argon2id$"));
+    assert!(!hash.contains("drop-secret"));
+    let config = fake.config();
+    assert_eq!(
+        mount_proxy(&config, 10000),
+        Some(format!("http://127.0.0.1:{LINK_PORT}"))
+    );
+    assert!(!has_allow_funnel(&config, 443));
+    assert!(!has_allow_funnel(&config, 8443));
+
+    assert!(matches!(
+        create_drop_link(
+            &fake,
+            &store.lock().unwrap(),
+            &clock,
+            LINK_PORT,
+            DownloadLinkRequest {
+                shared_folder_id: "documents",
+                target: "notes.md",
+                label: None,
+                expiry_days: Some(7),
+                password: None,
+            },
+        ),
+        Err(LinkError::TargetNotFolder(_))
+    ));
+
+    let open_drop = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        &clock,
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "Inbox",
+            label: None,
+            expiry_days: None,
+            password: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(open_drop.kind, KIND_DROP);
+    assert_eq!(open_drop.password_hash, None);
+    assert_eq!(open_drop.expires_at, None);
+
+    let download = create_link(&fake, &store, &clock, "notes.md", None, Some(7)).unwrap();
+    assert_eq!(download.kind, KIND_DOWNLOAD);
+    let guard = store.lock().unwrap();
+    let links = guard.share_links_for("documents").unwrap();
+    assert_eq!(links.len(), 3);
+    assert_eq!(
+        guard
+            .active_share_link_count(clock.now_epoch_secs())
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn drop_page_uploads_lands_files_collisions_sanitisation_and_download_links_unaffected() {
+    let (_temp, store, folder) = setup_store("Documents");
+    fs::write(folder.join("notes.md"), b"download notes").unwrap();
+    let inbox = folder.join("Inbox");
+    fs::create_dir(&inbox).unwrap();
+    fs::write(inbox.join("secret-existing.txt"), b"existing secret").unwrap();
+    fs::write(inbox.join("notes.txt"), b"existing notes").unwrap();
+    fs::write(inbox.join("README"), b"existing readme").unwrap();
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = Arc::new(FixedClock::new(1_800_000_000));
+    let drop = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "Inbox",
+            label: None,
+            expiry_days: Some(7),
+            password: None,
+        },
+    )
+    .unwrap();
+    let download = create_link(&fake, &store, clock.as_ref(), "notes.md", None, Some(7)).unwrap();
+    let server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: spacious_disk_space(),
+    })
+    .unwrap();
+    let addr = server.local_addr();
+
+    let page = raw_http_request(addr, "GET", &format!("/s/{}", drop.token), &[], "");
+    assert_eq!(page.status, 200);
+    assert_security_headers(&page);
+    let csp = page.header("content-security-policy").unwrap();
+    assert!(csp.contains("script-src 'self' 'sha256-"), "CSP was {csp}");
+    let html = page.body_text();
+    assert!(html.contains("Upload files to Inbox"));
+    assert!(html.contains("Choose files to send. You cannot see what is already in this folder."));
+    assert!(html.contains("Uploads are untrusted and are not antivirus-scanned in v1."));
+    assert!(html.contains("Choose files"));
+    assert!(html.contains("type=\"file\""));
+    assert!(html.contains("multiple"));
+    assert!(html.contains(">Done</button>"));
+    assert!(html.contains(
+        "Files keep their names; an existing name becomes name (1).ext. Uploads are refused if free disk would drop below 1 GB or 5%, and at most 4 uploads run at once."
+    ));
+    assert!(!html.contains("secret-existing.txt"));
+    assert!(!html.contains("existing secret"));
+    assert!(!html.contains("notes.txt"));
+    assert!(!html.contains("README"));
+    assert!(!html.contains(&folder.to_string_lossy().to_string()));
+
+    // Drop links cannot serve folder contents; download links still work.
+    for path in [
+        format!("/s/{}/f/secret-existing.txt", drop.token),
+        format!("/s/{}/zip", drop.token),
+        format!("/s/{}/u", drop.token),
+    ] {
+        let response = raw_http_request(addr, "GET", &path, &[], "");
+        assert_eq!(response.status, 404, "path {path}");
+    }
+    let download_page = raw_http_request(addr, "GET", &format!("/s/{}", download.token), &[], "");
+    assert_eq!(download_page.status, 200);
+    assert_eq!(
+        download_page.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(download_page.body_text().contains("notes.md"));
+    assert!(!download_page.body_text().contains("Upload files to"));
+
+    // Single upload lands in the target folder.
+    let uploaded = upload_request(addr, &drop.token, "hello.txt", b"hello upload", &[]);
+    assert_eq!(uploaded.status, 200, "{}", uploaded.body_text());
+    assert_security_headers(&uploaded);
+    assert_eq!(uploaded.header("content-type"), Some("application/json"));
+    let json: Value = serde_json::from_slice(&uploaded.body).unwrap();
+    assert_eq!(json["files"][0]["storedAs"], "hello.txt");
+    assert_eq!(json["files"][0]["size"], 12);
+    assert_eq!(fs::read(inbox.join("hello.txt")).unwrap(), b"hello upload");
+    assert!(!folder.join("hello.txt").exists());
+    assert!(part_files(&inbox).is_empty());
+
+    // Collisions: name (1).ext, name (2).ext and extension-less name (1).
+    let first_collision =
+        upload_request(addr, &drop.token, "notes.txt", b"uploaded notes one", &[]);
+    assert_eq!(first_collision.status, 200);
+    let json: Value = serde_json::from_slice(&first_collision.body).unwrap();
+    assert_eq!(json["files"][0]["storedAs"], "notes (1).txt");
+    assert_eq!(
+        fs::read(inbox.join("notes.txt")).unwrap(),
+        b"existing notes"
+    );
+    assert_eq!(
+        fs::read(inbox.join("notes (1).txt")).unwrap(),
+        b"uploaded notes one"
+    );
+
+    let second_collision =
+        upload_request(addr, &drop.token, "notes.txt", b"uploaded notes two", &[]);
+    assert_eq!(second_collision.status, 200);
+    let json: Value = serde_json::from_slice(&second_collision.body).unwrap();
+    assert_eq!(json["files"][0]["storedAs"], "notes (2).txt");
+    assert_eq!(
+        fs::read(inbox.join("notes (2).txt")).unwrap(),
+        b"uploaded notes two"
+    );
+
+    let no_ext = upload_request(addr, &drop.token, "README", b"uploaded readme", &[]);
+    assert_eq!(no_ext.status, 200);
+    let json: Value = serde_json::from_slice(&no_ext.body).unwrap();
+    assert_eq!(json["files"][0]["storedAs"], "README (1)");
+    assert_eq!(fs::read(inbox.join("README")).unwrap(), b"existing readme");
+    assert_eq!(
+        fs::read(inbox.join("README (1)")).unwrap(),
+        b"uploaded readme"
+    );
+
+    let spaced = upload_request(
+        addr,
+        &drop.token,
+        "Q3 report (final).pdf",
+        b"pdf bytes",
+        &[],
+    );
+    assert_eq!(spaced.status, 200);
+    assert_eq!(
+        fs::read(inbox.join("Q3 report (final).pdf")).unwrap(),
+        b"pdf bytes"
+    );
+
+    // Multiple files in one multipart request.
+    let multiple = upload_multiple_request(
+        addr,
+        &drop.token,
+        &[("multi-a.txt", b"AAA"), ("multi-b.txt", b"BBB")],
+        &[],
+    );
+    assert_eq!(multiple.status, 200);
+    assert_eq!(fs::read(inbox.join("multi-a.txt")).unwrap(), b"AAA");
+    assert_eq!(fs::read(inbox.join("multi-b.txt")).unwrap(), b"BBB");
+
+    // Unsafe names are rejected and never escape the target folder.
+    for bad_name in [
+        "../evil.txt",
+        "dir/evil.txt",
+        "dir\\evil.txt",
+        ".",
+        "..",
+        "bad\u{0}name.txt",
+        "bad\u{1}name.txt",
+    ] {
+        let response = upload_request(addr, &drop.token, bad_name, b"bad", &[]);
+        assert_eq!(response.status, 400, "bad filename {bad_name:?}");
+        assert!(!inbox.join("evil.txt").exists());
+        assert!(!folder.join("evil.txt").exists());
+        assert!(!folder.join("dir").exists());
+        assert!(part_files(&inbox).is_empty());
+    }
+
+    // Missing/invalid multipart body is refused with no file.
+    let invalid = raw_http_request(
+        addr,
+        "POST",
+        &format!("/s/{}/u", drop.token),
+        &[("Content-Type", "application/json")],
+        "{}",
+    );
+    assert_eq!(invalid.status, 400);
+    assert!(part_files(&inbox).is_empty());
+
+    server.shutdown();
+}
+
+#[test]
+fn drop_upload_password_gate_lockout_and_cookie_scope() {
+    let (_temp, store, folder) = setup_store("Documents");
+    let inbox = folder.join("Inbox");
+    fs::create_dir(&inbox).unwrap();
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = Arc::new(FixedClock::new(1_800_000_000));
+    let drop = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "Inbox",
+            label: None,
+            expiry_days: Some(7),
+            password: Some("drop-pass"),
+        },
+    )
+    .unwrap();
+    let other = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "Inbox",
+            label: None,
+            expiry_days: Some(7),
+            password: Some("other-pass"),
+        },
+    )
+    .unwrap();
+    let server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: spacious_disk_space(),
+    })
+    .unwrap();
+    let addr = server.local_addr();
+    let ip = "203.0.113.33";
+
+    let prompt = raw_http_request(
+        addr,
+        "GET",
+        &format!("/s/{}", drop.token),
+        &[("X-Forwarded-For", ip)],
+        "",
+    );
+    assert_eq!(prompt.status, 200);
+    assert_security_headers(&prompt);
+    assert!(prompt.body_text().contains("Enter the password"));
+    assert!(!prompt.body_text().contains("Upload files to"));
+
+    // 5 wrong passwords lock out the Drop Link prompt.
+    for attempt in 1..=5 {
+        let response = raw_http_request(
+            addr,
+            "POST",
+            &format!("/s/{}", drop.token),
+            &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("X-Forwarded-For", ip),
+            ],
+            &form_body("wrong"),
+        );
+        assert_eq!(response.status, 200);
+        if attempt == 5 {
+            assert!(response
+                .body_text()
+                .contains("Too many incorrect attempts. Try again in 1 minute."));
+        }
+    }
+    clock.advance(60);
+
+    let auth = raw_http_request(
+        addr,
+        "POST",
+        &format!("/s/{}", drop.token),
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("X-Forwarded-For", ip),
+            ("X-Forwarded-Proto", "https"),
+        ],
+        &form_body("drop-pass"),
+    );
+    assert_eq!(auth.status, 303);
+    assert_eq!(
+        auth.header("location"),
+        Some(format!("/s/{}", drop.token).as_str())
+    );
+    let set_cookie = set_cookie_value(&auth).expect("drop session cookie");
+    assert!(set_cookie.contains(&format!("Path=/s/{}", drop.token)));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("Max-Age=3600"));
+    assert!(set_cookie.contains("Secure"));
+    let cookie = cookie_pair(&set_cookie);
+
+    let page = raw_http_request(
+        addr,
+        "GET",
+        &format!("/s/{}", drop.token),
+        &[("Cookie", &cookie)],
+        "",
+    );
+    assert_eq!(page.status, 200);
+    assert!(page.body_text().contains("Upload files to Inbox"));
+
+    // Upload without a cookie is rejected and leaves no file.
+    let no_cookie = upload_request(addr, &drop.token, "nocookie.txt", b"nope", &[]);
+    assert_eq!(no_cookie.status, 401);
+    assert_security_headers(&no_cookie);
+    assert!(!inbox.join("nocookie.txt").exists());
+    assert!(part_files(&inbox).is_empty());
+
+    // Cookie scoped to /s/<token> does not unlock another Drop Link.
+    let other_page = raw_http_request(
+        addr,
+        "GET",
+        &format!("/s/{}", other.token),
+        &[("Cookie", &cookie)],
+        "",
+    );
+    assert_eq!(other_page.status, 200);
+    assert!(other_page.body_text().contains("Enter the password"));
+    let other_upload = upload_request(
+        addr,
+        &other.token,
+        "wrong-link.txt",
+        b"nope",
+        &[("Cookie", &cookie)],
+    );
+    assert_eq!(other_upload.status, 401);
+    assert!(!inbox.join("wrong-link.txt").exists());
+
+    // Cookie allows upload through /u.
+    let uploaded = upload_request(
+        addr,
+        &drop.token,
+        "cookie.txt",
+        b"with cookie",
+        &[("Cookie", &cookie)],
+    );
+    assert_eq!(uploaded.status, 200, "{}", uploaded.body_text());
+    assert_eq!(fs::read(inbox.join("cookie.txt")).unwrap(), b"with cookie");
+
+    // Session expires after ~1 h.
+    clock.advance(3601);
+    let expired_page = raw_http_request(
+        addr,
+        "GET",
+        &format!("/s/{}", drop.token),
+        &[("Cookie", &cookie)],
+        "",
+    );
+    assert_eq!(expired_page.status, 200);
+    assert!(expired_page.body_text().contains("Enter the password"));
+    let expired_upload = upload_request(
+        addr,
+        &drop.token,
+        "expired.txt",
+        b"nope",
+        &[("Cookie", &cookie)],
+    );
+    assert_eq!(expired_upload.status, 401);
+    assert!(!inbox.join("expired.txt").exists());
+
+    server.shutdown();
+}
+
+#[test]
+fn drop_upload_rate_limit_applies_to_page_and_u_using_xff() {
+    let (_temp, store, folder) = setup_store("Documents");
+    let inbox = folder.join("Inbox");
+    fs::create_dir(&inbox).unwrap();
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = Arc::new(FixedClock::new(1_800_000_000));
+    let drop = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "Inbox",
+            label: None,
+            expiry_days: Some(7),
+            password: None,
+        },
+    )
+    .unwrap();
+    let server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: spacious_disk_space(),
+    })
+    .unwrap();
+    let addr = server.local_addr();
+    let ip = "203.0.113.44";
+
+    for index in 0..30 {
+        let response = raw_http_request(
+            addr,
+            "GET",
+            &format!("/s/{}", drop.token),
+            &[("X-Forwarded-For", ip)],
+            "",
+        );
+        assert_eq!(response.status, 200, "drop page request {index}");
+    }
+    let limited_upload = upload_request(
+        addr,
+        &drop.token,
+        "limited.txt",
+        b"no",
+        &[("X-Forwarded-For", ip)],
+    );
+    assert_eq!(limited_upload.status, 429);
+    assert_security_headers(&limited_upload);
+    assert_eq!(limited_upload.body_text(), "Too Many Requests\n");
+    assert!(!inbox.join("limited.txt").exists());
+
+    // Other XFF IP has its own bucket and can upload.
+    let other_ip_upload = upload_request(
+        addr,
+        &drop.token,
+        "allowed.txt",
+        b"yes",
+        &[("X-Forwarded-For", "203.0.113.45")],
+    );
+    assert_eq!(other_ip_upload.status, 200);
+    assert_eq!(fs::read(inbox.join("allowed.txt")).unwrap(), b"yes");
+
+    // XFF absent falls back to 127.0.0.1 and ignores spoofed X-Real-IP.
+    for index in 0..30 {
+        let spoof = format!("198.51.100.{}", index + 1);
+        let response = raw_http_request(
+            addr,
+            "GET",
+            &format!("/s/{}", drop.token),
+            &[("X-Real-IP", &spoof)],
+            "",
+        );
+        assert_eq!(response.status, 200, "fallback drop page {index}");
+    }
+    let fallback_limited = upload_request(
+        addr,
+        &drop.token,
+        "fallback-limited.txt",
+        b"no",
+        &[("X-Real-IP", "198.51.100.200")],
+    );
+    assert_eq!(fallback_limited.status, 429);
+    assert!(!inbox.join("fallback-limited.txt").exists());
+
+    server.shutdown();
+}
+
+#[test]
+fn drop_upload_streams_large_file_cleans_aborted_and_startup_orphans() {
+    let (_temp, store, folder) = setup_store("Documents");
+    let inbox = folder.join("Inbox");
+    let nested = inbox.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let orphan_inbox = inbox.join(format!("{UPLOAD_PART_PREFIX}orphan1{UPLOAD_PART_SUFFIX}"));
+    let orphan_nested = nested.join(format!("{UPLOAD_PART_PREFIX}orphan2{UPLOAD_PART_SUFFIX}"));
+    let orphan_root = folder.join(format!("{UPLOAD_PART_PREFIX}root{UPLOAD_PART_SUFFIX}"));
+    let user_part = inbox.join("notes.part");
+    let user_tailcloud_named = inbox.join(".tailcloud-upload-keep.txt");
+    let user_nested_part = nested.join("user-upload.part");
+    fs::write(&orphan_inbox, b"orphan").unwrap();
+    fs::write(&orphan_nested, b"orphan").unwrap();
+    fs::write(&orphan_root, b"orphan").unwrap();
+    fs::write(&user_part, b"keep me").unwrap();
+    fs::write(&user_tailcloud_named, b"keep me too").unwrap();
+    fs::write(&user_nested_part, b"keep nested").unwrap();
+
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = Arc::new(FixedClock::new(1_800_000_000));
+    let drop = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "Inbox",
+            label: None,
+            expiry_days: Some(7),
+            password: None,
+        },
+    )
+    .unwrap();
+    // Starting the link server runs orphan cleanup for TailCloud .part files only.
+    let server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: spacious_disk_space(),
+    })
+    .unwrap();
+    let addr = server.local_addr();
+    assert!(!orphan_inbox.exists());
+    assert!(!orphan_nested.exists());
+    assert!(!orphan_root.exists());
+    assert!(user_part.exists());
+    assert!(user_tailcloud_named.exists());
+    assert!(user_nested_part.exists());
+
+    // Multi-megabyte streaming upload arrives intact.
+    let big: Vec<u8> = (0..3 * 1024 * 1024)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let big_response = upload_request(addr, &drop.token, "big.bin", &big, &[]);
+    assert_eq!(big_response.status, 200, "{}", big_response.body_text());
+    let stored = fs::read(inbox.join("big.bin")).unwrap();
+    assert_eq!(stored.len(), big.len());
+    assert_eq!(stored, big);
+    assert!(part_files(&inbox).is_empty());
+
+    // Interrupted upload leaves no partial final file and no .part file.
+    let aborted = start_partial_upload(
+        addr,
+        &drop.token,
+        "aborted.txt",
+        b"partial payload",
+        b"rest of payload",
+        &[],
+    );
+    assert!(wait_until(Duration::from_secs(10), || {
+        part_files(&inbox).len() == 1
+    }));
+    aborted.abort();
+    assert!(wait_until(Duration::from_secs(10), || {
+        part_files(&inbox).is_empty() && !inbox.join("aborted.txt").exists()
+    }));
+    assert!(!inbox.join("aborted.txt").exists());
+    assert!(part_files(&inbox).is_empty());
+
+    server.shutdown();
+}
+
+#[test]
+fn drop_upload_disk_floor_uses_larger_of_one_gib_or_five_percent() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(
+        required_free_floor(DiskSpace {
+            total_bytes: 10 * GIB,
+            available_bytes: 0,
+        }),
+        GIB
+    );
+    assert_eq!(
+        required_free_floor(DiskSpace {
+            total_bytes: 20 * GIB,
+            available_bytes: 0,
+        }),
+        GIB
+    );
+    assert_eq!(
+        required_free_floor(DiskSpace {
+            total_bytes: 100 * GIB,
+            available_bytes: 0,
+        }),
+        5 * GIB
+    );
+
+    let (_temp, store, folder) = setup_store("Documents");
+    let inbox = folder.join("Inbox");
+    fs::create_dir(&inbox).unwrap();
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = Arc::new(FixedClock::new(1_800_000_000));
+    let drop = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "Inbox",
+            label: None,
+            expiry_days: Some(7),
+            password: None,
+        },
+    )
+    .unwrap();
+    let disk = Arc::new(TestDiskSpace::new(DiskSpace {
+        total_bytes: 10 * GIB,
+        available_bytes: GIB - 1,
+    }));
+    let server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: disk.clone(),
+    })
+    .unwrap();
+    let addr = server.local_addr();
+
+    // Below floor before starting: refused with no temp or final file.
+    let refused_before = upload_request(addr, &drop.token, "before.txt", b"hello", &[]);
+    assert_eq!(refused_before.status, 507);
+    assert_security_headers(&refused_before);
+    assert!(!inbox.join("before.txt").exists());
+    assert!(part_files(&inbox).is_empty());
+
+    // Enough at preflight but the file size crosses the floor during upload.
+    disk.set(DiskSpace {
+        total_bytes: 10 * GIB,
+        available_bytes: GIB + 10,
+    });
+    let payload = vec![b'x'; 100];
+    let refused_during = upload_request(addr, &drop.token, "during.txt", &payload, &[]);
+    assert_eq!(refused_during.status, 507);
+    assert!(refused_during.body_text().contains("disk_full"));
+    assert!(!inbox.join("during.txt").exists());
+    assert!(part_files(&inbox).is_empty());
+
+    // Plenty of space: upload succeeds.
+    disk.set(DiskSpace {
+        total_bytes: 10 * GIB,
+        available_bytes: 2 * GIB,
+    });
+    let allowed = upload_request(addr, &drop.token, "allowed.txt", &payload, &[]);
+    assert_eq!(allowed.status, 200);
+    assert_eq!(fs::read(inbox.join("allowed.txt")).unwrap(), payload);
+
+    server.shutdown();
+}
+
+#[test]
+fn drop_upload_concurrency_is_four_per_link_and_same_name_uploads_are_atomic() {
+    let (_temp, store, folder) = setup_store("Documents");
+    let inbox_a = folder.join("InboxA");
+    let inbox_b = folder.join("InboxB");
+    fs::create_dir(&inbox_a).unwrap();
+    fs::create_dir(&inbox_b).unwrap();
+    let fake = FakeFunnel::new(serve_private_config(), true);
+    let clock = Arc::new(FixedClock::new(1_800_000_000));
+    let drop_a = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "InboxA",
+            label: None,
+            expiry_days: Some(7),
+            password: None,
+        },
+    )
+    .unwrap();
+    let drop_b = create_drop_link(
+        &fake,
+        &store.lock().unwrap(),
+        clock.as_ref(),
+        LINK_PORT,
+        DownloadLinkRequest {
+            shared_folder_id: "documents",
+            target: "InboxB",
+            label: None,
+            expiry_days: Some(7),
+            password: None,
+        },
+    )
+    .unwrap();
+    let server = start_link_server(LinkServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        store: store.clone(),
+        clock: clock.clone(),
+        disk_space: spacious_disk_space(),
+    })
+    .unwrap();
+    let addr = server.local_addr();
+
+    // Two concurrent same-name uploads never clobber each other.
+    let same_one = start_partial_upload(addr, &drop_b.token, "same.txt", b"first", b"-upload", &[]);
+    let same_two =
+        start_partial_upload(addr, &drop_b.token, "same.txt", b"second", b"-upload", &[]);
+    assert!(wait_until(Duration::from_secs(10), || {
+        part_files(&inbox_b).len() == 2
+    }));
+    let first = std::thread::spawn(move || same_one.finish());
+    let second = std::thread::spawn(move || same_two.finish());
+    let first_response = first.join().unwrap();
+    let second_response = second.join().unwrap();
+    assert_eq!(first_response.status, 200, "{}", first_response.body_text());
+    assert_eq!(
+        second_response.status,
+        200,
+        "{}",
+        second_response.body_text()
+    );
+    assert!(part_files(&inbox_b).is_empty());
+    let first_contents = fs::read(inbox_b.join("same.txt")).unwrap();
+    let second_contents = fs::read(inbox_b.join("same (1).txt")).unwrap();
+    let mut contents = vec![first_contents, second_contents];
+    contents.sort();
+    let mut expected = vec![b"first-upload".to_vec(), b"second-upload".to_vec()];
+    expected.sort();
+    assert_eq!(contents, expected);
+
+    // Four concurrent uploads for link A are held open.
+    let mut held = Vec::new();
+    for name in ["hold-1.txt", "hold-2.txt", "hold-3.txt", "hold-4.txt"] {
+        held.push(start_partial_upload(
+            addr,
+            &drop_a.token,
+            name,
+            b"part",
+            b"-rest",
+            &[],
+        ));
+    }
+    assert!(wait_until(Duration::from_secs(10), || {
+        part_files(&inbox_a).len() == 4
+    }));
+
+    // 5th upload for link A is refused cleanly; link B remains independent.
+    let fifth = upload_request(addr, &drop_a.token, "blocked.txt", b"no", &[]);
+    assert_eq!(fifth.status, 429);
+    assert_security_headers(&fifth);
+    assert!(fifth.body_text().contains("too_many_uploads"));
+    assert!(!inbox_a.join("blocked.txt").exists());
+    assert_eq!(part_files(&inbox_a).len(), 4);
+
+    let other_link = upload_request(addr, &drop_b.token, "other-link.txt", b"yes", &[]);
+    assert_eq!(other_link.status, 200, "{}", other_link.body_text());
+    assert_eq!(fs::read(inbox_b.join("other-link.txt")).unwrap(), b"yes");
+
+    // Finishing one held upload releases the permit for link A.
+    let finished = held.pop().unwrap().finish();
+    assert_eq!(finished.status, 200, "{}", finished.body_text());
+    assert_eq!(fs::read(inbox_a.join("hold-4.txt")).unwrap(), b"part-rest");
+    assert!(wait_until(Duration::from_secs(10), || {
+        part_files(&inbox_a).len() == 3
+    }));
+    let after_release = upload_request(addr, &drop_a.token, "after-release.txt", b"ok", &[]);
+    assert_eq!(after_release.status, 200, "{}", after_release.body_text());
+    assert_eq!(fs::read(inbox_a.join("after-release.txt")).unwrap(), b"ok");
+
+    // Aborting the remaining held uploads releases permits and removes temp files.
+    for upload in held {
+        upload.abort();
+    }
+    assert!(wait_until(Duration::from_secs(10), || {
+        part_files(&inbox_a).is_empty()
+    }));
+    for name in ["hold-1.txt", "hold-2.txt", "hold-3.txt"] {
+        assert!(!inbox_a.join(name).exists());
+    }
 
     server.shutdown();
 }

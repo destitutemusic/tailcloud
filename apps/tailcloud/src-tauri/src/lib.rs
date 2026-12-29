@@ -33,10 +33,10 @@ use tailcloud_core::host::{
     shared_folder_availability, LocalEntry,
 };
 use tailcloud_core::links::{
-    create_download_link, link_status, quit_warning, recipient_url, reconcile_funnel_at_startup,
-    remembered_funnel_hostname, remembered_funnel_port, revoke_link, set_link_password,
-    start_link_server, ActiveLinks, DownloadLinkRequest, LinkError, LinkServerConfig,
-    RunningLinkServer, StoreActiveLinks,
+    create_download_link, create_drop_link as core_create_drop_link, link_status, quit_warning,
+    recipient_url, reconcile_funnel_at_startup, remembered_funnel_hostname, remembered_funnel_port,
+    revoke_link, set_link_password, start_link_server, ActiveLinks, DownloadLinkRequest, LinkError,
+    LinkServerConfig, RunningLinkServer, StoreActiveLinks, SystemDiskSpace,
 };
 use tailcloud_core::service::{
     start_host_service, HostServiceConfig, HostServiceStartError, RunningHostService,
@@ -677,6 +677,9 @@ fn map_link_error(err: LinkError) -> CommandError {
         LinkError::InvalidTarget(_) => {
             CommandError::new("invalid_target", "That item can't be shared.")
         }
+        LinkError::TargetNotFolder(_) => {
+            CommandError::new("invalid_target", "Drop Links can only target a folder.")
+        }
         LinkError::InvalidExpiry(_) => {
             CommandError::new("invalid_expiry", "Choose 1, 7, 30 days or Never.")
         }
@@ -905,6 +908,36 @@ fn create_share_link(
     let link_port = state.link_server.local_addr().port();
     let store = state.store.lock().map_err(|_| lock_error())?;
     let link = create_download_link(
+        state.tailscale.as_ref(),
+        &store,
+        state.clock.as_ref(),
+        link_port,
+        DownloadLinkRequest {
+            shared_folder_id: &shared_folder_id,
+            target: &target,
+            label: label.as_deref(),
+            expiry_days,
+            password: password.as_deref(),
+        },
+    )
+    .map_err(map_link_error)?;
+    let now = state.clock.now_epoch_secs();
+    let url = link_url(&store, &link.token);
+    Ok(ShareLinkDto::from_link(&link, now, url))
+}
+
+#[tauri::command]
+fn create_drop_link(
+    shared_folder_id: String,
+    target: String,
+    label: Option<String>,
+    expiry_days: Option<u32>,
+    password: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ShareLinkDto, CommandError> {
+    let link_port = state.link_server.local_addr().port();
+    let store = state.store.lock().map_err(|_| lock_error())?;
+    let link = core_create_drop_link(
         state.tailscale.as_ref(),
         &store,
         state.clock.as_ref(),
@@ -1251,6 +1284,7 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         store: store.clone(),
         clock: clock.clone(),
+        disk_space: Arc::new(SystemDiskSpace),
     })?;
     let active_links: Arc<dyn ActiveLinks> =
         Arc::new(StoreActiveLinks::new(store.clone(), clock.clone()));
@@ -1364,6 +1398,7 @@ pub fn run() {
             complete_onboarding,
             remove_folder,
             create_share_link,
+            create_drop_link,
             list_share_links,
             revoke_share_link,
             set_share_link_password,
