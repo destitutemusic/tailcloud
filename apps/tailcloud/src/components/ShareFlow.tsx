@@ -43,6 +43,7 @@ export function ShareFlow({
 }: ShareFlowProps) {
   const [step, setStep] = useState<ShareStep>("choice");
   const [label, setLabel] = useState("");
+  const [password, setPassword] = useState("");
   const [expiryDays, setExpiryDays] = useState<number | null>(7);
   const [createdLink, setCreatedLink] = useState<ShareLink | null>(null);
   const [funnel, setFunnel] = useState<FunnelStatus | null>(null);
@@ -127,6 +128,7 @@ export function ShareFlow({
         entry.name,
         label.trim() ? label.trim() : null,
         expiryDays,
+        password.length > 0 ? password : null,
       );
       setCreatedLink(created);
       setStep("created");
@@ -300,6 +302,20 @@ export function ShareFlow({
               </label>
             ))}
           </div>
+        </div>
+        <div className="field">
+          <label className="field-label" htmlFor="share-link-password">
+            Password (optional)
+          </label>
+          <input
+            id="share-link-password"
+            className="text-input"
+            type="password"
+            placeholder="Leave blank for no password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            autoComplete="new-password"
+          />
         </div>
         <div className="callout">
           <span>

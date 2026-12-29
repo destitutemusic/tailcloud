@@ -16,6 +16,7 @@ interface HostFolderScreenProps {
   onRetryLinks: () => void;
   onShare: (entry: FileEntry) => void;
   onCopyLink: (url: string) => Promise<void> | void;
+  onPasswordLink: (link: ShareLink) => void;
   onRevokeLink: (link: ShareLink) => void;
   onGoToContents: () => void;
 }
@@ -34,6 +35,7 @@ export function HostFolderScreen({
   onRetryLinks,
   onShare,
   onCopyLink,
+  onPasswordLink,
   onRevokeLink,
   onGoToContents,
 }: HostFolderScreenProps) {
@@ -82,6 +84,7 @@ export function HostFolderScreen({
           error={linksError}
           onRetry={onRetryLinks}
           onCopy={onCopyLink}
+          onPassword={onPasswordLink}
           onRevoke={onRevokeLink}
           onGoToContents={onGoToContents}
         />

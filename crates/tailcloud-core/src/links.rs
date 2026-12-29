@@ -6,6 +6,7 @@
 //! always checks the link's live state (unknown, expired and revoked tokens
 //! produce the same unavailable page).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -15,7 +16,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
-use axum::body::Body;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
@@ -23,6 +26,7 @@ use axum::Router;
 use bytes::Bytes;
 use futures_core::Stream;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use sha2::{Digest, Sha256};
 
 use crate::clock::Clock;
 use crate::funnel::{sync_funnel, FunnelError, FunnelStateKind};
@@ -138,6 +142,7 @@ pub enum LinkError {
     InvalidExpiry(u32),
     LinkNotFound(String),
     TokenGeneration(String),
+    PasswordHash(String),
     Io(io::Error),
 }
 
@@ -154,6 +159,9 @@ impl fmt::Display for LinkError {
             Self::LinkNotFound(id) => write!(f, "Share Link not found: {id}"),
             Self::TokenGeneration(message) => {
                 write!(f, "could not generate a link token: {message}")
+            }
+            Self::PasswordHash(message) => {
+                write!(f, "could not hash the Share Link password: {message}")
             }
             Self::Io(err) => write!(f, "{err}"),
         }
@@ -337,11 +345,65 @@ fn resolve_existing_under(root: &Path, segments: &[String]) -> Result<PathBuf, C
     Ok(canonical)
 }
 
+pub const PASSWORD_SESSION_TTL_SECS: i64 = 3600;
+const PASSWORD_SESSION_BYTES: usize = 32;
+const PASSWORD_SALT_BYTES: usize = 16;
+
+fn link_argon2() -> Argon2<'static> {
+    #[cfg(debug_assertions)]
+    {
+        // Unoptimised debug builds make the default Argon2id cost very slow in
+        // tests; verification reads the parameters from the stored PHC string,
+        // so release builds still create/verify with the full default params.
+        use argon2::{Algorithm, Params, Version};
+        let params = Params::new(4096, 1, 1, None).expect("valid debug Argon2 params");
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        Argon2::default()
+    }
+}
+
+/// Hashes a Share Link password with Argon2id and a fresh per-link salt
+/// generated from `getrandom`. The returned PHC string is the only form
+/// stored anywhere.
+pub fn hash_link_password(password: &str) -> Result<String, LinkError> {
+    let mut salt_bytes = [0u8; PASSWORD_SALT_BYTES];
+    getrandom::fill(&mut salt_bytes).map_err(|err| LinkError::PasswordHash(err.to_string()))?;
+    let salt = SaltString::encode_b64(&salt_bytes)
+        .map_err(|err| LinkError::PasswordHash(err.to_string()))?;
+    link_argon2()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|err| LinkError::PasswordHash(err.to_string()))
+}
+
+fn verify_link_password(password: &str, password_hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(password_hash) else {
+        return false;
+    };
+    link_argon2()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+fn hash_session_token(token: &str) -> String {
+    base64url_no_pad(&Sha256::digest(token.as_bytes()))
+}
+
+fn generate_session_token() -> Result<String, LinkError> {
+    let mut bytes = [0u8; PASSWORD_SESSION_BYTES];
+    getrandom::fill(&mut bytes).map_err(|err| LinkError::TokenGeneration(err.to_string()))?;
+    Ok(base64url_no_pad(&bytes))
+}
+
 pub struct DownloadLinkRequest<'a> {
     pub shared_folder_id: &'a str,
     pub target: &'a str,
     pub label: Option<&'a str>,
     pub expiry_days: Option<u32>,
+    pub password: Option<&'a str>,
 }
 
 /// Creates a Download Link for a file or folder in a Shared Folder and
@@ -410,6 +472,10 @@ pub fn create_download_link(
         FunnelStateKind::Ready => {}
     }
 
+    let password_hash = match request.password {
+        Some(password) if !password.is_empty() => Some(hash_link_password(password)?),
+        _ => None,
+    };
     let token = generate_token()?;
     let id = generate_token()?;
     let expires_at = request
@@ -424,7 +490,7 @@ pub fn create_download_link(
         target_kind: target_kind.to_string(),
         label,
         expiry_days: request.expiry_days,
-        password_hash: None,
+        password_hash,
         created_at: now,
         expires_at,
         revoked: false,
@@ -436,6 +502,28 @@ pub fn create_download_link(
         return Err(LinkError::Funnel(err));
     }
     Ok(link)
+}
+
+/// Sets, changes or removes (`password = None`) a Share Link's password.
+/// Existing password sessions for the link are invalidated.
+pub fn set_link_password(
+    store: &Store,
+    id: &str,
+    password: Option<&str>,
+) -> Result<ShareLink, LinkError> {
+    if store.share_link_by_id(id)?.is_none() {
+        return Err(LinkError::LinkNotFound(id.to_string()));
+    }
+    let password_hash = match password {
+        Some(value) if !value.is_empty() => Some(hash_link_password(value)?),
+        _ => None,
+    };
+    if !store.set_share_link_password(id, password_hash.as_deref())? {
+        return Err(LinkError::LinkNotFound(id.to_string()));
+    }
+    store
+        .share_link_by_id(id)?
+        .ok_or_else(|| LinkError::LinkNotFound(id.to_string()))
 }
 
 /// Revokes a Share Link permanently and reconciles the Funnel mount (removing
@@ -516,9 +604,94 @@ impl fmt::Display for LinkServerStartError {
 
 impl std::error::Error for LinkServerStartError {}
 
+const RATE_LIMIT_BURST: f64 = 30.0;
+const RATE_LIMIT_REFILL_PER_SEC: f64 = 1.0;
+const LOCKOUT_THRESHOLD: u32 = 5;
+const LOCKOUT_BASE_SECS: i64 = 60;
+const LOCKOUT_CAP_SECS: i64 = 900;
+const SESSION_COOKIE_NAME: &str = "tc_session";
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LockoutState {
+    failures: u32,
+    lockout_level: u32,
+    locked_until: Option<i64>,
+}
+
+#[derive(Debug, Default)]
+struct AuthState {
+    rate: HashMap<String, TokenBucket>,
+    lockouts: HashMap<(String, String), LockoutState>,
+}
+
+impl AuthState {
+    fn allow_request(&mut self, ip: &str, now: i64) -> bool {
+        let bucket = self.rate.entry(ip.to_string()).or_insert(TokenBucket {
+            tokens: RATE_LIMIT_BURST,
+            last_refill: now,
+        });
+        let elapsed = now.saturating_sub(bucket.last_refill).max(0) as f64;
+        if elapsed > 0.0 {
+            bucket.tokens =
+                (bucket.tokens + elapsed * RATE_LIMIT_REFILL_PER_SEC).min(RATE_LIMIT_BURST);
+            bucket.last_refill = now;
+        }
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn lockout_remaining(&mut self, link_id: &str, ip: &str, now: i64) -> Option<i64> {
+        let key = (link_id.to_string(), ip.to_string());
+        let entry = self.lockouts.get_mut(&key)?;
+        match entry.locked_until {
+            Some(until) if until > now => Some(until - now),
+            Some(_) => {
+                entry.locked_until = None;
+                entry.failures = 0;
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn record_password_failure(&mut self, link_id: &str, ip: &str, now: i64) -> Option<i64> {
+        let key = (link_id.to_string(), ip.to_string());
+        let entry = self.lockouts.entry(key).or_default();
+        if entry.locked_until.is_some_and(|until| until <= now) {
+            entry.locked_until = None;
+            entry.failures = 0;
+        }
+        entry.failures += 1;
+        if entry.failures >= LOCKOUT_THRESHOLD {
+            let exponent = entry.lockout_level.min(4);
+            let seconds = (LOCKOUT_BASE_SECS * (1i64 << exponent)).min(LOCKOUT_CAP_SECS);
+            entry.lockout_level = (entry.lockout_level + 1).min(4);
+            entry.failures = 0;
+            entry.locked_until = Some(now + seconds);
+            return Some(seconds);
+        }
+        None
+    }
+
+    fn reset_password_failures(&mut self, link_id: &str, ip: &str) {
+        self.lockouts.remove(&(link_id.to_string(), ip.to_string()));
+    }
+}
+
 struct LinkServerInner {
     store: Arc<Mutex<Store>>,
     clock: Arc<dyn Clock>,
+    auth: Mutex<AuthState>,
 }
 
 pub struct RunningLinkServer {
@@ -554,6 +727,7 @@ pub fn start_link_server(
     let inner = Arc::new(LinkServerInner {
         store: config.store,
         clock: config.clock,
+        auth: Mutex::new(AuthState::default()),
     });
     let router: Router = Router::new()
         .fallback(link_dispatch)
@@ -601,7 +775,6 @@ fn content_security_policy() -> &'static str {
     static POLICY: OnceLock<String> = OnceLock::new();
     POLICY
         .get_or_init(|| {
-            use sha2::{Digest, Sha256};
             let digest = Sha256::digest(WEB_CSS.as_bytes());
             format!(
                 "default-src 'self'; style-src 'self' 'sha256-{}'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
@@ -661,13 +834,141 @@ fn unavailable_page() -> Response {
     html_response(StatusCode::NOT_FOUND, render_unavailable_page())
 }
 
+fn too_many_requests() -> Response {
+    let mut response = Response::new(Body::from("Too Many Requests\n"));
+    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+fn redirect_with_cookie(location: &str, cookie: Option<&str>) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    if let Some(cookie) = cookie {
+        if let Ok(value) = HeaderValue::from_str(cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let mut pair = part.trim().splitn(2, '=');
+            let name = pair.next().unwrap_or("").trim();
+            let value = pair.next().unwrap_or("").trim();
+            if name == SESSION_COOKIE_NAME && !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn valid_session(store: &Store, headers: &HeaderMap, link: &ShareLink, now: i64) -> bool {
+    let Some(token) = session_token_from_headers(headers) else {
+        return false;
+    };
+    let token_hash = hash_session_token(&token);
+    matches!(
+        store.link_session(&token_hash),
+        Ok(Some(session)) if session.link_id == link.id && session.expires_at > now
+    )
+}
+
+fn parse_password_form(body: &[u8]) -> String {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return String::new();
+    };
+    for pair in text.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_key = percent_decode_str(key).decode_utf8().ok();
+        if decoded_key.as_deref() == Some("password") {
+            let replaced = value.replace('+', " ");
+            return percent_decode_str(&replaced)
+                .decode_utf8()
+                .map(|decoded| decoded.into_owned())
+                .unwrap_or_default();
+        }
+    }
+    String::new()
+}
+
+fn request_is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("https")
+        })
+        .unwrap_or(false)
+}
+
+fn session_cookie_header(value: &str, link_token: &str, secure: bool) -> String {
+    let mut cookie = format!(
+        "{SESSION_COOKIE_NAME}={value}; Path=/s/{link_token}; Max-Age={PASSWORD_SESSION_TTL_SECS}; HttpOnly; SameSite=Lax"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+fn password_lockout_message(remaining_secs: i64) -> String {
+    let minutes = ((remaining_secs + 59) / 60).max(1);
+    format!(
+        "Too many incorrect attempts. Try again in {minutes} minute{}.",
+        if minutes == 1 { "" } else { "s" }
+    )
+}
+
 async fn link_dispatch(State(state): State<Arc<LinkServerInner>>, request: Request) -> Response {
     let method = request.method().clone();
     let raw_path = request.uri().path().to_string();
-    let response = if method != Method::GET {
-        plain_404()
+    let headers = request.headers().clone();
+    let now = state.clock.now_epoch_secs();
+    let public_link_route = raw_path == "/s" || raw_path.starts_with("/s/");
+    if public_link_route {
+        let ip = recipient_ip(&headers);
+        let allowed = {
+            let mut auth = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+            auth.allow_request(&ip, now)
+        };
+        if !allowed {
+            return with_security_headers(too_many_requests());
+        }
+    }
+    let response = if method == Method::GET {
+        handle_link_request(&state, &raw_path, &method, &headers, None, now)
+    } else if method == Method::POST && public_link_route {
+        match to_bytes(request.into_body(), 16 * 1024).await {
+            Ok(body) => handle_link_request(
+                &state,
+                &raw_path,
+                &method,
+                &headers,
+                Some(body.as_ref()),
+                now,
+            ),
+            Err(_) => plain_404(),
+        }
     } else {
-        handle_link_request(&state, &raw_path)
+        plain_404()
     };
     with_security_headers(response)
 }
@@ -726,7 +1027,14 @@ fn parse_link_route(raw_path: &str) -> Option<LinkRoute> {
     }
 }
 
-fn handle_link_request(state: &LinkServerInner, raw_path: &str) -> Response {
+fn handle_link_request(
+    state: &LinkServerInner,
+    raw_path: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    body: Option<&[u8]>,
+    now: i64,
+) -> Response {
     let Some(route) = parse_link_route(raw_path) else {
         return plain_404();
     };
@@ -735,7 +1043,6 @@ fn handle_link_request(state: &LinkServerInner, raw_path: &str) -> Response {
             token.clone()
         }
     };
-    let now = state.clock.now_epoch_secs();
     let link = {
         let store = match state.store.lock() {
             Ok(store) => store,
@@ -749,6 +1056,83 @@ fn handle_link_request(state: &LinkServerInner, raw_path: &str) -> Response {
     };
     if link.kind != KIND_DOWNLOAD || link_status(&link, now) != LinkStatus::Active {
         return unavailable_page();
+    }
+
+    let ip = recipient_ip(headers);
+    if let Some(password_hash) = link.password_hash.as_deref() {
+        let has_session = {
+            let store = match state.store.lock() {
+                Ok(store) => store,
+                Err(_) => return plain_404(),
+            };
+            valid_session(&store, headers, &link, now)
+        };
+        if has_session {
+            if *method == Method::POST {
+                return redirect_with_cookie(raw_path, None);
+            }
+        } else {
+            let locked = {
+                let mut auth = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+                auth.lockout_remaining(&link.id, &ip, now)
+            };
+            if let Some(remaining) = locked {
+                return html_response(
+                    StatusCode::OK,
+                    render_password_prompt_page(
+                        raw_path,
+                        Some(&password_lockout_message(remaining)),
+                    ),
+                );
+            }
+            if *method == Method::POST {
+                let password = parse_password_form(body.unwrap_or(&[]));
+                if verify_link_password(&password, password_hash) {
+                    {
+                        let mut auth = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+                        auth.reset_password_failures(&link.id, &ip);
+                    }
+                    let Ok(session_token) = generate_session_token() else {
+                        return plain_404();
+                    };
+                    let token_hash = hash_session_token(&session_token);
+                    let expires_at = now + PASSWORD_SESSION_TTL_SECS;
+                    {
+                        let store = match state.store.lock() {
+                            Ok(store) => store,
+                            Err(_) => return plain_404(),
+                        };
+                        if store
+                            .insert_link_session(&token_hash, &link.id, now, expires_at)
+                            .is_err()
+                        {
+                            return plain_404();
+                        }
+                    }
+                    let cookie = session_cookie_header(
+                        &session_token,
+                        &link.token,
+                        request_is_https(headers),
+                    );
+                    return redirect_with_cookie(raw_path, Some(&cookie));
+                }
+                let locked = {
+                    let mut auth = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+                    auth.record_password_failure(&link.id, &ip, now)
+                };
+                let message = match locked {
+                    Some(remaining) => password_lockout_message(remaining),
+                    None => "Incorrect password. Try again.".to_string(),
+                };
+                return html_response(
+                    StatusCode::OK,
+                    render_password_prompt_page(raw_path, Some(&message)),
+                );
+            }
+            return html_response(StatusCode::OK, render_password_prompt_page(raw_path, None));
+        }
+    } else if *method == Method::POST {
+        return redirect_with_cookie(raw_path, None);
     }
 
     let folder = {
@@ -1322,6 +1706,11 @@ body{background:#F4F1EA;color:#16211F;font-family:system-ui,-apple-system,sans-s
 .web-row .w-size{font-family:ui-monospace,monospace;font-size:11px;color:#5C6763}
 .web-row a{font-size:12px;font-weight:600;color:#16211F}
 .web-foot{margin-top:34px;padding-top:16px;border-top:1px solid #D9D4C7;font-size:12px;color:#5C6763;line-height:1.6}
+.web-alert{border:1px solid #D9D4C7;border-left:3px solid #B53A2B;background:#FBF9F4;border-radius:4px;padding:14px 16px;font-size:13px;color:#16211F;line-height:1.6;margin-bottom:18px}
+.web-form{display:flex;flex-direction:column;gap:12px;max-width:340px;margin-top:8px}
+.web-label{font-family:ui-monospace,monospace;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#5C6763}
+.web-input{height:38px;width:100%;padding:0 12px;border:1px solid #16211F;border-radius:4px;background:#FBF9F4;color:#16211F;font-family:system-ui,-apple-system,sans-serif;font-size:14px}
+.web-form .web-btn{align-self:flex-start;font-family:system-ui,-apple-system,sans-serif;cursor:pointer}
 "#;
 
 fn render_page(title: &str, inner: &str) -> String {
@@ -1370,6 +1759,23 @@ fn render_folder_page(name: &str, rows: &[(String, u64, String)], token: &str) -
         token = html_escape(token),
     );
     render_page(&format!("{name} · TailCloud"), &inner)
+}
+
+fn render_password_prompt_page(action_path: &str, message: Option<&str>) -> String {
+    let alert = message
+        .map(|message| {
+            format!(
+                "<div class=\"web-alert\" role=\"alert\">{}</div>\n",
+                html_escape(message)
+            )
+        })
+        .unwrap_or_default();
+    let inner = format!(
+        "<h1 id=\"page-title\">Enter the password</h1>\n<div class=\"web-sub\">This link is protected.</div>\n{alert}<form class=\"web-form\" method=\"post\" action=\"{action}\">\n<label class=\"web-label\" for=\"password\">Password</label>\n<input class=\"web-input\" id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required autofocus>\n<button class=\"web-btn\" type=\"submit\">Continue</button>\n</form>",
+        alert = alert,
+        action = html_escape(action_path),
+    );
+    render_page("TailCloud", &inner)
 }
 
 fn render_unavailable_page() -> String {
