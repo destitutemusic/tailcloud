@@ -322,6 +322,7 @@ jobs:
   release:
     name: Checksums, updater manifest and draft release
     needs: [prepare, build-desktop, android, ios]
+    if: always() && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -333,6 +334,74 @@ jobs:
           pattern: release-*
           path: downloaded
           merge-multiple: true
+
+      - name: Summarize collected artifacts
+        id: summary
+        shell: bash
+        env:
+          BUILD_DESKTOP_RESULT: ${{ needs.build-desktop.result }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+          IOS_RESULT: ${{ needs.ios.result }}
+        run: |
+          shopt -s nullglob
+          missing=()
+          summarize_platform() {
+            local label="$1"
+            local reason="$2"
+            shift 2
+            local files=() pattern file name joined=""
+            for pattern in "$@"; do
+              for file in downloaded/$pattern; do
+                if [ -e "$file" ]; then
+                  files+=("$file")
+                fi
+              done
+            done
+            if [ ${#files[@]} -eq 0 ]; then
+              if [ -n "$reason" ] && [ "$reason" != "success" ]; then
+                echo "- ${label}: missing (job ${reason})"
+              else
+                echo "- ${label}: missing"
+              fi
+              missing+=("$label")
+            else
+              for file in "${files[@]}"; do
+                name="${file##*/}"
+                if [ -z "$joined" ]; then
+                  joined="$name"
+                else
+                  joined="$joined, $name"
+                fi
+              done
+              echo "- ${label}: ${joined}"
+            fi
+          }
+          {
+            echo "## Collected release artifacts"
+            echo
+            summarize_platform "Windows" "$BUILD_DESKTOP_RESULT" "TailCloud_*-setup.exe*"
+            summarize_platform "macOS" "$BUILD_DESKTOP_RESULT" "TailCloud*.dmg" "TailCloud*.app.tar.gz*"
+            summarize_platform "Linux" "$BUILD_DESKTOP_RESULT" "TailCloud_*.AppImage*" "TailCloud_*.deb*"
+            summarize_platform "Android" "$ANDROID_RESULT" "TailCloud_*.apk"
+            summarize_platform "iOS" "$IOS_RESULT" "TailCloud-ios-simulator.zip"
+            echo
+            echo "Build job results: build-desktop=${BUILD_DESKTOP_RESULT}, android=${ANDROID_RESULT}, ios=${IOS_RESULT}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ ${#missing[@]} -gt 0 ]; then
+            missing_list=""
+            for label in "${missing[@]}"; do
+              if [ -z "$missing_list" ]; then
+                missing_list="$label"
+              else
+                missing_list="$missing_list, $label"
+              fi
+            done
+            echo "partial=true" >> "$GITHUB_OUTPUT"
+            echo "missing=${missing_list}" >> "$GITHUB_OUTPUT"
+          else
+            echo "partial=false" >> "$GITHUB_OUTPUT"
+            echo "missing=" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Generate checksums and updater manifest
         id: assets
@@ -417,6 +486,8 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           HAS_MANIFEST: ${{ steps.assets.outputs.updater_manifest }}
+          PARTIAL: ${{ steps.summary.outputs.partial }}
+          MISSING: ${{ steps.summary.outputs.missing }}
         run: |
           if [ "$HAS_MANIFEST" = "true" ]; then
             cat >> "$GITHUB_STEP_SUMMARY" <<EOF
@@ -436,4 +507,10 @@ jobs:
 
           \`latest.json\` was not generated because no updater signatures were found (TAURI_SIGNING_PRIVATE_KEY is not configured). Unsigned installers, the Android APK, iOS simulator zip and checksums are attached to this workflow run as \`tailcloud-release-assets\`. Configure the updater/Android secrets and re-run to create a draft GitHub Release. See docs/release-signing-secrets.md.
           EOF
+            if [ "$PARTIAL" = "true" ]; then
+              cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+
+          > **Warning:** This unsigned dry run produced a partial artifact set. Missing platform artifacts: ${MISSING}. \`SHA256SUMS.txt\` covers only the collected artifacts; this is not a complete release set. Tagged and signed releases require every platform.
+          EOF
+            fi
           fi
