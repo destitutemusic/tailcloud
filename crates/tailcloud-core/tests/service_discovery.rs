@@ -1964,6 +1964,91 @@ fn host_service_start_reports_port_in_use_and_recovers() {
     service.shutdown();
 }
 
+#[test]
+fn host_service_starts_with_partial_bind_and_reports_skipped_address() {
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let bindable = SocketAddr::from(([127, 0, 0, 1], port));
+    // TEST-NET-1 is not assigned locally, so bind fails with EADDRNOTAVAIL
+    // (the Windows IPv6 symptom from issue #51).
+    let unassignable = SocketAddr::from(([192, 0, 2, 1], port));
+    let fake = FakeTailscale::new(Ok(base_status()));
+    let (_dir, store) = temp_store();
+    let clock = Arc::new(FixedClock::new(1_700_000_000));
+
+    let service = start_host_service(HostServiceConfig {
+        bind_addrs: vec![bindable, unassignable],
+        hello: HelloPayload::for_host("host1", "n-host", "host1.tail123.ts.net"),
+        tailscale: Arc::new(fake),
+        store,
+        clock,
+        link_port: None,
+        notifier: Arc::new(NoopNotifier),
+    })
+    .expect("partial bind must still start the Host service");
+
+    assert_eq!(service.local_addrs(), &[bindable]);
+    assert_eq!(service.skipped_addrs().len(), 1);
+    assert_eq!(service.skipped_addrs()[0].addr, unassignable);
+    assert!(!service.skipped_addrs()[0].error.is_empty());
+    let (status, body) = http_get(&format!("http://{bindable}{HELLO_PATH}"));
+    assert_eq!(status, 200);
+    let hello = HelloPayload::from_json(&body).unwrap();
+    assert_eq!(hello.node_id, "n-host");
+    service.shutdown();
+}
+
+#[test]
+fn host_service_fails_when_all_addresses_are_unbindable() {
+    let unassignable = SocketAddr::from(([192, 0, 2, 1], 0));
+    let fake = FakeTailscale::new(Ok(base_status()));
+    let (_dir, store) = temp_store();
+    let clock = Arc::new(FixedClock::new(1_700_000_000));
+
+    let result = start_host_service(HostServiceConfig {
+        bind_addrs: vec![unassignable],
+        hello: HelloPayload::for_host("host1", "n-host", "host1.tail123.ts.net"),
+        tailscale: Arc::new(fake),
+        store,
+        clock,
+        link_port: None,
+        notifier: Arc::new(NoopNotifier),
+    });
+    assert!(matches!(
+        result,
+        Err(HostServiceStartError::Bind { addr, .. }) if addr == unassignable
+    ));
+}
+
+#[test]
+fn host_service_port_in_use_aborts_partial_bind_and_releases_successes() {
+    let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied = holder.local_addr().unwrap();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let free = probe.local_addr().unwrap();
+    drop(probe);
+    let fake = FakeTailscale::new(Ok(base_status()));
+    let (_dir, store) = temp_store();
+    let clock = Arc::new(FixedClock::new(1_700_000_000));
+
+    let result = start_host_service(HostServiceConfig {
+        bind_addrs: vec![free, occupied],
+        hello: HelloPayload::for_host("host1", "n-host", "host1.tail123.ts.net"),
+        tailscale: Arc::new(fake),
+        store,
+        clock,
+        link_port: None,
+        notifier: Arc::new(NoopNotifier),
+    });
+    assert!(matches!(result, Err(HostServiceStartError::PortInUse(found)) if found == occupied));
+    // The free listener bound before the in-use address must have been
+    // dropped, preserving the single-Host invariant.
+    let rebound = TcpListener::bind(free).expect("partial listener released");
+    drop(rebound);
+    drop(holder);
+}
+
 // ---- Desktop discovery ------------------------------------------------------------------------
 
 fn discovery_with_peer_servers(

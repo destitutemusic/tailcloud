@@ -150,8 +150,15 @@ export interface Bootstrap {
   mobileListenerError?: string | null;
 }
 
+export interface HostServiceBinding {
+  addr: string;
+  error: string;
+}
+
 export interface HostServiceStatus {
   state: HostServiceState;
+  boundAddrs?: string[];
+  skippedAddrs?: HostServiceBinding[];
 }
 
 export interface TailscaleCheck {

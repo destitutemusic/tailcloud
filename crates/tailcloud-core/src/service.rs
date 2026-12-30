@@ -51,49 +51,87 @@ impl fmt::Display for BindError {
 
 impl std::error::Error for BindError {}
 
+/// An address the Host service could not bind while starting with at least
+/// one other bound address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedAddress {
+    pub addr: SocketAddr,
+    pub error: String,
+}
+
+#[derive(Debug)]
 pub(crate) struct BoundListeners {
     listeners: Vec<TcpListener>,
     addrs: Vec<SocketAddr>,
+    skipped: Vec<SkippedAddress>,
 }
 
 impl BoundListeners {
     pub(crate) fn addresses(&self) -> &[SocketAddr] {
         &self.addrs
     }
+
+    pub(crate) fn skipped(&self) -> &[SkippedAddress] {
+        &self.skipped
+    }
 }
 
+/// Binds each address independently. Non-`AddrInUse` failures skip the address
+/// and keep the listeners that bound; if no address binds, the first bind
+/// error is returned. `AddrInUse` always fails the whole bind so two Host
+/// instances cannot serve different addresses on the same port.
 pub(crate) fn bind_listeners(addrs: &[SocketAddr]) -> Result<BoundListeners, BindError> {
     let mut listeners = Vec::new();
     let mut bound = Vec::new();
+    let mut skipped = Vec::new();
+    let mut port_in_use: Option<SocketAddr> = None;
     for addr in addrs {
         match TcpListener::bind(addr) {
             Ok(listener) => {
                 if let Err(err) = listener.set_nonblocking(true) {
-                    return Err(BindError::Other {
+                    skipped.push(SkippedAddress {
                         addr: *addr,
-                        message: err.to_string(),
+                        error: err.to_string(),
                     });
+                    continue;
                 }
                 let local = listener.local_addr().unwrap_or(*addr);
                 listeners.push(listener);
                 bound.push(local);
             }
             Err(err) => {
-                drop(listeners);
-                return Err(if err.kind() == std::io::ErrorKind::AddrInUse {
-                    BindError::PortInUse(*addr)
+                if err.kind() == std::io::ErrorKind::AddrInUse {
+                    port_in_use.get_or_insert(*addr);
                 } else {
-                    BindError::Other {
+                    skipped.push(SkippedAddress {
                         addr: *addr,
-                        message: err.to_string(),
-                    }
-                });
+                        error: err.to_string(),
+                    });
+                }
             }
         }
+    }
+    if let Some(addr) = port_in_use {
+        drop(listeners);
+        return Err(BindError::PortInUse(addr));
+    }
+    if bound.is_empty() {
+        if let Some(first) = skipped.first() {
+            return Err(BindError::Other {
+                addr: first.addr,
+                message: first.error.clone(),
+            });
+        }
+        return Ok(BoundListeners {
+            listeners,
+            addrs: bound,
+            skipped,
+        });
     }
     Ok(BoundListeners {
         listeners,
         addrs: bound,
+        skipped,
     })
 }
 
@@ -241,6 +279,7 @@ struct HostServiceInner {
 /// Handle to a running 47800 Host app service.
 pub struct RunningHostService {
     server: RunningServer,
+    skipped_addrs: Vec<SkippedAddress>,
     _inner: Arc<HostServiceInner>,
 }
 
@@ -249,14 +288,23 @@ impl RunningHostService {
         self.server.local_addrs()
     }
 
+    /// Configured bind addresses this instance could not bind. Empty for a
+    /// fully bound service.
+    pub fn skipped_addrs(&self) -> &[SkippedAddress] {
+        &self.skipped_addrs
+    }
+
     pub fn shutdown(self) {
         self.server.shutdown();
     }
 }
 
-/// Binds the Host app service to every address in `config.bind_addrs` and
-/// serves `GET /tailcloud/v1/hello` plus the `whois`-gated Link Request
-/// routes. Binding fails without auto-switching ports.
+/// Binds the Host app service independently to every address in
+/// `config.bind_addrs` and serves `GET /tailcloud/v1/hello` plus the
+/// `whois`-gated Link Request routes. Addresses that cannot bind are skipped
+/// while at least one listener binds; the service fails only when none bind
+/// or any address is already in use. Binding fails without auto-switching
+/// ports.
 pub fn start_host_service(
     config: HostServiceConfig,
 ) -> Result<RunningHostService, HostServiceStartError> {
@@ -276,6 +324,7 @@ pub fn start_host_service(
         }
     }
     let bound = bind_listeners(&config.bind_addrs)?;
+    let skipped_addrs = bound.skipped().to_vec();
     let inner = Arc::new(HostServiceInner {
         hello: config.hello,
         tailscale: config.tailscale,
@@ -290,6 +339,7 @@ pub fn start_host_service(
     let server = RunningServer::spawn(bound, router);
     Ok(RunningHostService {
         server,
+        skipped_addrs,
         _inner: inner,
     })
 }
@@ -1183,4 +1233,45 @@ async fn mobile_dispatch(
         }
     }
     json_response(StatusCode::OK, &OkBody { ok: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn free_loopback_addr() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    #[test]
+    fn bind_listeners_keeps_successes_and_reports_skipped() {
+        let bindable = free_loopback_addr();
+        let unassignable = SocketAddr::from(([192, 0, 2, 1], bindable.port()));
+        let bound = bind_listeners(&[bindable, unassignable]).unwrap();
+        assert_eq!(bound.addresses(), &[bindable]);
+        assert_eq!(bound.skipped().len(), 1);
+        assert_eq!(bound.skipped()[0].addr, unassignable);
+        assert!(!bound.skipped()[0].error.is_empty());
+    }
+
+    #[test]
+    fn bind_listeners_errors_when_all_addresses_fail() {
+        let unassignable = SocketAddr::from(([192, 0, 2, 1], 0));
+        let err = bind_listeners(&[unassignable]).unwrap_err();
+        assert!(matches!(err, BindError::Other { addr, .. } if addr == unassignable));
+    }
+
+    #[test]
+    fn bind_listeners_fails_and_releases_successes_when_any_address_is_in_use() {
+        let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied = holder.local_addr().unwrap();
+        let free = free_loopback_addr();
+        let err = bind_listeners(&[free, occupied]).unwrap_err();
+        assert_eq!(err, BindError::PortInUse(occupied));
+        // The earlier successful listener must have been dropped so the
+        // address is immediately reusable.
+        let rebound = TcpListener::bind(free).expect("partial listener released");
+        drop(rebound);
+    }
 }
