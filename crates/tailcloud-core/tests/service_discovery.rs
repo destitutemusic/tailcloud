@@ -2379,6 +2379,26 @@ fn host_announcer_targets_only_online_member_peers_and_throttles_cycles() {
 }
 
 #[test]
+fn host_announcer_prefers_a_peers_ipv4_when_ipv6_is_listed_first() {
+    let server = announcer_server();
+    let mut status = base_status();
+    let mut target = peer("n-a", "peer-a", "127.0.0.1", true, "1");
+    target.tailscale_ips = vec![
+        "fd7a:115c:a1e0::bc3b:d766".to_string(),
+        "127.0.0.1".to_string(),
+    ];
+    status.peers.push(target);
+    let clock = Arc::new(FixedClock::new(3_000));
+    let (announcer, _fake) = announcer_fixture(&server, status, clock);
+
+    let report = announcer.announce(AnnounceTrigger::Startup);
+    assert_eq!(report.targeted, 1);
+    assert_eq!(report.delivered, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(server.hits(), 1);
+}
+
+#[test]
 fn host_announcer_is_best_effort_with_timeout_no_retries_and_bounded_concurrency() {
     // Timeout: server delays every response beyond the 150ms client timeout;
     // the announcer sends once (no retries) and returns promptly.
