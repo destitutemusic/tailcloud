@@ -82,6 +82,7 @@ function smokeEnv(dataDir, outFile, expect, extraEnv = {}) {
     ...process.env,
     TAILCLOUD_DATA_DIR: dataDir,
     TAILCLOUD_DISABLE_AUTOSTART: "1",
+    TAILCLOUD_DISABLE_UPDATE_CHECK: "1",
     TAILCLOUD_TAILSCALE_BIN: fakeTailscale,
     TAILCLOUD_TAILSCALE_SOCKET: path.join(tempRoot, "no-tailscale.sock"),
     TAILCLOUD_SMOKE_OUT: outFile,

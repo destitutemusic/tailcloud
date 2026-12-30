@@ -13,6 +13,8 @@ mod mobile;
 mod platform;
 #[cfg(desktop)]
 mod smoke;
+#[cfg(desktop)]
+mod updater;
 
 #[cfg(desktop)]
 pub use desktop::{quit_app, AppState};

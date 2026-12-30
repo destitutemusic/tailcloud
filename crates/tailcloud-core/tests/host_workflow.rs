@@ -690,15 +690,18 @@ fn settings_default_and_persist_across_reopen() {
         let store = Store::open(&db_path).unwrap();
         assert!(store.launch_at_login().unwrap());
         assert!(store.alerts_enabled().unwrap());
+        assert!(store.auto_update_enabled().unwrap());
         assert!(!store.onboarding_completed().unwrap());
 
         store.set_launch_at_login(false).unwrap();
         store.set_alerts_enabled(false).unwrap();
+        store.set_auto_update_enabled(false).unwrap();
         store.set_onboarding_completed(true).unwrap();
     }
     let reopened = Store::open(&db_path).unwrap();
     assert!(!reopened.launch_at_login().unwrap());
     assert!(!reopened.alerts_enabled().unwrap());
+    assert!(!reopened.auto_update_enabled().unwrap());
     assert!(reopened.onboarding_completed().unwrap());
 }
 

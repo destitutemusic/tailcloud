@@ -4,6 +4,7 @@
 //! `tailcloud-core` services in-process: Tailscale status/readiness, the
 //! Taildrive share for Shared Folders, the local SQLite store, tray and Quit.
 
+use crate::updater::{self, UpdateRuntime, UpdateStatusDto};
 use crate::{platform, smoke};
 
 use std::fs;
@@ -124,6 +125,7 @@ pub struct AppState {
     taildrive: TaildriveClient,
     host_service: Mutex<HostServiceManager>,
     link_server: RunningLinkServer,
+    updates: Arc<UpdateRuntime>,
 }
 
 #[derive(Debug, Serialize)]
@@ -302,6 +304,7 @@ impl From<FunnelStatus> for FunnelStatusDto {
 pub struct SettingsDto {
     launch_at_login: bool,
     alerts_enabled: bool,
+    auto_update_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -436,6 +439,7 @@ fn settings_from(store: &Store) -> Result<SettingsDto, CommandError> {
     Ok(SettingsDto {
         launch_at_login: store.launch_at_login().map_err(store_error)?,
         alerts_enabled: store.alerts_enabled().map_err(store_error)?,
+        auto_update_enabled: store.auto_update_enabled().map_err(store_error)?,
     })
 }
 
@@ -1312,6 +1316,47 @@ fn set_alerts_enabled(
 }
 
 #[tauri::command]
+fn set_auto_update_enabled(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<SettingsDto, CommandError> {
+    let settings = {
+        let store = state.store.lock().map_err(|_| lock_error())?;
+        store
+            .set_auto_update_enabled(enabled)
+            .map_err(store_error)?;
+        settings_from(&store)?
+    };
+    if !enabled {
+        state.updates.clear();
+    }
+    Ok(settings)
+}
+
+#[tauri::command]
+fn get_update_status(state: State<'_, AppState>) -> UpdateStatusDto {
+    state.updates.status()
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateStatusDto, CommandError> {
+    let store = state.store.clone();
+    let updates = state.updates.clone();
+    Ok(updater::check_for_update(app, store, updates, true).await)
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), CommandError> {
+    let updates = state.updates.clone();
+    updater::install_update(app, updates)
+        .await
+        .map_err(|message| CommandError::new("update_install_failed", message))
+}
+
+#[tauri::command]
 fn open_external(url: String, app: AppHandle) -> Result<(), CommandError> {
     if !ALLOWED_EXTERNAL_URLS.contains(&url.as_str()) {
         return Err(CommandError::new("invalid_url", "That link isn't allowed."));
@@ -1614,6 +1659,7 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
             announcer: None,
         }),
         link_server,
+        updates: Arc::new(UpdateRuntime::new(app.package_info().version.to_string())),
     };
     {
         let guard = state
@@ -1633,7 +1679,14 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_notification::init());
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_updater::Builder::new()
+                .default_version_comparator(|current, release| {
+                    updater::allows_update(&current.to_string(), &release.version.to_string())
+                })
+                .build(),
+        );
 
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_autostart::init(
@@ -1681,6 +1734,14 @@ pub fn run() {
 
             spawn_announcer_timer(app.handle().clone());
             spawn_funnel_timer(app.handle().clone());
+            {
+                let state = app.state::<AppState>();
+                updater::start_auto_checks(
+                    app.handle().clone(),
+                    state.store.clone(),
+                    state.updates.clone(),
+                );
+            }
             smoke::start(app.handle());
             Ok(())
         })
@@ -1734,6 +1795,10 @@ pub fn run() {
             list_host_folder,
             set_launch_at_login,
             set_alerts_enabled,
+            set_auto_update_enabled,
+            get_update_status,
+            check_for_updates,
+            install_update,
             open_external,
             copy_text,
             request_quit,

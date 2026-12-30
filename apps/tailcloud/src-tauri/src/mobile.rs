@@ -101,6 +101,7 @@ impl From<WebDavEntry> for FileEntryDto {
 pub struct SettingsDto {
     launch_at_login: bool,
     alerts_enabled: bool,
+    auto_update_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -272,6 +273,7 @@ fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, CommandError> {
         settings: SettingsDto {
             launch_at_login: false,
             alerts_enabled: false,
+            auto_update_enabled: false,
         },
         tailscale_available: true,
         tailscale_state: "connected".to_string(),

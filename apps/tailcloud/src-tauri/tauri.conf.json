@@ -24,9 +24,20 @@
       "csp": null
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg3QkI4NDhEMUQ4N0Y3OUUKUldTZTk0Y2RqWVM3aHhQOVZKNDhuVURHa3dJVEJiMmFZc0ovQXFEUHlkWmtZTkUycjl2cFBEWWYK",
+      "endpoints": [
+        "https://github.com/destitutemusic/tailcloud/releases/latest/download/latest.json"
+      ],
+      "allowDowngrades": false,
+      "requireSignedVersion": true
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub const SETTING_LAUNCH_AT_LOGIN: &str = "launch_at_login";
 pub const SETTING_ALERTS_ENABLED: &str = "alerts_enabled";
+pub const SETTING_AUTO_UPDATE: &str = "auto_update_enabled";
 pub const SETTING_ONBOARDING_COMPLETED: &str = "onboarding_completed";
 
 /// A folder shared with the Tailnet.
@@ -440,6 +441,14 @@ impl Store {
 
     pub fn set_alerts_enabled(&self, enabled: bool) -> Result<(), StoreError> {
         self.set_bool_setting(SETTING_ALERTS_ENABLED, enabled)
+    }
+
+    pub fn auto_update_enabled(&self) -> Result<bool, StoreError> {
+        self.bool_setting(SETTING_AUTO_UPDATE, true)
+    }
+
+    pub fn set_auto_update_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_bool_setting(SETTING_AUTO_UPDATE, enabled)
     }
 
     pub fn onboarding_completed(&self) -> Result<bool, StoreError> {
