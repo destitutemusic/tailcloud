@@ -184,7 +184,10 @@ function commandCollect(options) {
 function commandChecksums(options) {
   const assetsDir = required(options, "assets");
   const outDir = required(options, "out");
-  copyAssets(assetsDir, outDir);
+  const assets = copyAssets(assetsDir, outDir);
+  if (assets.length === 0) {
+    fail(`no TailCloud release artifacts found in ${assetsDir}`);
+  }
   const count = writeChecksums(outDir);
   console.log(`wrote SHA256SUMS.txt for ${count} files`);
 }

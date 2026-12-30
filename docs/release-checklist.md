@@ -53,12 +53,19 @@ Support floors and artifact/architecture mapping are in
   `tag` input defaulting to `v<version>`) to validate builds without creating
   a tag. Without updater signing secrets it is a dry run: assets and
   checksums are uploaded as workflow artifacts and no draft release is
-  created.
+  created. The unsigned dry run tolerates a missing platform build (for
+  example a macOS runner cancelled for capacity): it writes
+  `SHA256SUMS.txt` for the artifacts that were collected, lists the missing
+  platform in the run summary, and fails only if no product artifacts were
+  collected at all. Signed builds and tagged releases remain strict and
+  require all platforms and `latest.json`.
 
 ## 3. Workflow outputs and draft release promotion
 
 Running the workflow on a `v*` tag (or `workflow_dispatch` with updater
-signing configured) downloads all platform builds and produces:
+signing configured) downloads all platform builds and produces (an unsigned
+`workflow_dispatch` dry run produces the artifacts for the platforms that
+built, without `.sig` files or `latest.json`):
 
 - `TailCloud_<version>_x64-setup.exe` (Windows NSIS, unsigned at the
   no-account boundary) and `.exe.sig` when updater signing is configured.
