@@ -1,0 +1,437 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (must equal v<version from tauri.conf.json>; defaults to that)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compute release version and tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(node -e "console.log(require('./apps/tailcloud/src-tauri/tauri.conf.json').version)")
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+            is_tag=true
+          else
+            tag="${INPUT_TAG:-v$version}"
+            is_tag=false
+          fi
+          node -e '
+            const [version, tag] = process.argv.slice(1);
+            if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) {
+              console.error("Invalid tauri.conf.json version: " + version);
+              process.exit(1);
+            }
+            if (!/^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(tag)) {
+              console.error("Invalid release tag (expected v<SemVer>, e.g. v1.0.0-rc.1): " + tag);
+              process.exit(1);
+            }
+            if (tag !== "v" + version) {
+              console.error("Tag " + tag + " does not match tauri.conf.json version " + version + "; bump the app version before tagging.");
+              process.exit(1);
+            }
+          ' "$version" "$tag"
+          prerelease=false
+          case "$tag" in
+            *-*) prerelease=true ;;
+          esac
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "prerelease=$prerelease"
+            echo "is_tag=$is_tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release $tag (version $version, prerelease=$prerelease, is_tag=$is_tag)" >> "$GITHUB_STEP_SUMMARY"
+
+  build-desktop:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64 NSIS
+            os: windows-latest
+            platform: windows
+            target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            bundles: nsis
+          - name: macOS universal DMG
+            os: macos-latest
+            platform: macos
+            target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            bundles: dmg
+          - name: Linux x86_64 AppImage + deb
+            os: ubuntu-22.04
+            platform: linux
+            target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
+            bundles: appimage deb
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl file libayatana-appindicator3-dev libfuse2 \
+            libgtk-3-dev librsvg2-dev libssl-dev libsoup-3.0-dev \
+            libwebkit2gtk-4.1-dev libxdo-dev patchelf wget
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build desktop bundle
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          args=(--ci --target "${{ matrix.target }}" --bundles ${{ matrix.bundles }})
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false}}' > updater-off.json
+            args+=(--config updater-off.json)
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building without updater artifacts for this run."
+          fi
+          pnpm --filter @tailcloud/app tauri build "${args[@]}"
+
+      - name: Collect release assets
+        shell: bash
+        run: node scripts/release-manifest.mjs collect --platform "${{ matrix.platform }}" --bundle-dir target --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: Build Android release APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK and NDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK/cmdline-tools" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK" --install "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;27.0.12077973"
+          echo "NDK_HOME=$SDK/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Configure Android signing
+        shell: bash
+        env:
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEY_DIR="$RUNNER_TEMP/tailcloud-android-signing"
+          mkdir -p "$KEY_DIR"
+          if [ -n "${ANDROID_KEY_BASE64:-}" ]; then
+            if [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+              echo "ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets are required when ANDROID_KEY_BASE64 is set." >&2
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEY_BASE64" | base64 --decode > "$KEY_DIR/release.jks"
+            alias_name="$ANDROID_KEY_ALIAS"
+            store_password="$ANDROID_KEY_PASSWORD"
+          else
+            echo "::warning::ANDROID_KEY_BASE64 is not set; generating an ephemeral release keystore for this run. Add the Android signing secrets so every release uses the same signing key."
+            alias_name="tailcloud"
+            store_password="$(openssl rand -hex 24)"
+            echo "::add-mask::$store_password"
+            keytool -genkeypair -v -keystore "$KEY_DIR/release.jks" -alias "$alias_name" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$store_password" -keypass "$store_password" \
+              -dname "CN=TailCloud Release, OU=Release, O=TailCloud, C=IE" >/dev/null
+          fi
+          {
+            echo "keyAlias=$alias_name"
+            echo "password=$store_password"
+            echo "storeFile=$KEY_DIR/release.jks"
+          } > apps/tailcloud/src-tauri/gen/android/keystore.properties
+
+      - name: Build release APK
+        run: pnpm --filter @tailcloud/app tauri android build --apk --ci --target aarch64
+
+      - name: Collect release APK
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p dist
+          APK=$(find apps/tailcloud/src-tauri/gen/android/app/build/outputs/apk -type f -path '*/release/*.apk' | sort | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "No release APK found under gen/android/app/build/outputs/apk" >&2
+            exit 1
+          fi
+          cp "$APK" "dist/TailCloud_${VERSION}_arm64.apk"
+          ls -l dist
+
+      - name: Clean up Android signing material
+        if: always()
+        shell: bash
+        run: rm -rf apps/tailcloud/src-tauri/gen/android/keystore.properties "$RUNNER_TEMP/tailcloud-android-signing"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/*
+          if-no-files-found: error
+
+  ios:
+    name: Build iOS simulator app
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Expose pnpm and node to Xcode build scripts
+        run: |
+          sudo ln -sf "$(command -v node)" /usr/local/bin/node
+          sudo ln -sf "$(command -v pnpm)" /usr/local/bin/pnpm
+
+      - name: Generate Xcode project
+        working-directory: apps/tailcloud/src-tauri/gen/apple
+        run: xcodegen generate --spec project.yml
+
+      - name: Build simulator app
+        run: pnpm --filter @tailcloud/app tauri ios build --debug --no-sign --ci --target aarch64-sim
+
+      - name: Package simulator app
+        shell: bash
+        run: |
+          APP=$(find target apps/tailcloud/src-tauri/gen/apple -type d -name '*.app' 2>/dev/null | head -n 1)
+          if [ -z "$APP" ]; then
+            echo "Built simulator .app not found" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$APP" dist/TailCloud-ios-simulator.zip
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Checksums, updater manifest and draft release
+    needs: [prepare, build-desktop, android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: downloaded
+          merge-multiple: true
+
+      - name: Generate checksums and updater manifest
+        id: assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          shopt -s nullglob
+          sigs=(downloaded/*.sig)
+          if [ ${#sigs[@]} -gt 0 ]; then
+            node scripts/release-manifest.mjs build \
+              --version "$VERSION" \
+              --tag "$TAG" \
+              --assets downloaded \
+              --out dist \
+              --notes "TailCloud $TAG"
+            node scripts/release-manifest.mjs verify \
+              --manifest dist/latest.json \
+              --assets dist
+            echo "updater_manifest=true" >> "$GITHUB_OUTPUT"
+          else
+            node scripts/release-manifest.mjs checksums --assets downloaded --out dist
+            echo "updater_manifest=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No updater signatures were produced; latest.json was not generated. Configure TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD to produce a signed updater manifest."
+          fi
+          ls -l dist
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailcloud-release-assets
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Require updater manifest for tagged releases
+        if: needs.prepare.outputs.is_tag == 'true' && steps.assets.outputs.updater_manifest != 'true'
+        shell: bash
+        run: |
+          echo "::error::Tagged releases require the TAURI_SIGNING_PRIVATE_KEY (and optional TAURI_SIGNING_PRIVATE_KEY_PASSWORD) repository secret so updater artifacts and latest.json can be signed. See docs/release-signing-secrets.md." >&2
+          exit 1
+
+      - name: Create or update draft GitHub Release
+        if: steps.assets.outputs.updater_manifest == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          IS_TAG: ${{ needs.prepare.outputs.is_tag }}
+        run: |
+          cat > release-notes.md <<EOF
+          TailCloud ${TAG}
+
+          - Updater manifest: latest.json
+          - Checksums: SHA256SUMS.txt
+          - Desktop installers are unsigned unless the owner has configured signing certificates; see docs/release-signing-secrets.md.
+          - Android APK signing secrets are optional for CI dry-runs; see docs/release-signing-secrets.md.
+          - iOS is distributed through the separate TestFlight/App Store lane; see docs/release-ios-testflight.md.
+          EOF
+          prerelease_args=()
+          if [ "$PRERELEASE" = "true" ]; then
+            prerelease_args+=(--prerelease)
+          fi
+          target_args=()
+          if [ "$IS_TAG" != "true" ]; then
+            target_args=(--target "$GITHUB_SHA")
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --draft \
+              --title "TailCloud $TAG" \
+              --notes-file release-notes.md \
+              "${target_args[@]}" \
+              "${prerelease_args[@]}"
+          fi
+
+      - name: Record promotion instructions
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          HAS_MANIFEST: ${{ steps.assets.outputs.updater_manifest }}
+        run: |
+          if [ "$HAS_MANIFEST" = "true" ]; then
+            cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Draft release ${TAG} is ready for review
+
+          Drafts are not public. Review the draft on GitHub Releases, then promote it when satisfied:
+
+          \`\`\`sh
+          gh release edit ${TAG} --draft=false
+          \`\`\`
+
+          Pre-release tags (\`v1.0.0-rc.N\`) are marked pre-release. The app's stable updater endpoint reads \`releases/latest/download/latest.json\`, which GitHub serves from the latest published, non-prerelease release.
+          EOF
+          else
+            cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Release build completed without updater signing
+
+          \`latest.json\` was not generated because no updater signatures were found (TAURI_SIGNING_PRIVATE_KEY is not configured). Unsigned installers, the Android APK, iOS simulator zip and checksums are attached to this workflow run as \`tailcloud-release-assets\`. Configure the updater/Android secrets and re-run to create a draft GitHub Release. See docs/release-signing-secrets.md.
+          EOF
+          fi

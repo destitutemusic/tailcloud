@@ -22,6 +22,7 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { ShareFlow } from "./components/ShareFlow";
 import { Shell, type HostSection } from "./components/Shell";
 import { TailscaleRequiredScreen } from "./components/TailscaleRequiredScreen";
+import { UpdateRestartDialog } from "./components/UpdateRestartDialog";
 import { WelcomeScreen } from "./components/WelcomeScreen";
 import {
   api,
@@ -36,6 +37,7 @@ import {
   type ShareLink,
   type SharedFolder,
   type TailscaleCheck,
+  type UpdateStatus,
 } from "./lib/bridge";
 import {
   ADMIN_POLICY_URL,
@@ -136,6 +138,7 @@ export default function App({
   const [settings, setSettings] = useState<Settings>({
     launchAtLogin: true,
     alertsEnabled: true,
+    autoUpdateEnabled: true,
   });
   const [hosts, setHosts] = useState<HostInfo[]>([]);
   const [hostsLoading, setHostsLoading] = useState(false);
@@ -166,6 +169,15 @@ export default function App({
   const [settingsPending, setSettingsPending] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [quitWarning, setQuitWarning] = useState<QuitWarning | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({
+    state: "idle",
+    currentVersion: "",
+  });
+  const [updateActionPending, setUpdateActionPending] = useState(false);
+  const [updateDismissedVersion, setUpdateDismissedVersion] = useState<
+    string | null
+  >(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   // Host local Shared Folder view.
   const [hostFolder, setHostFolder] = useState<SharedFolder | null>(null);
@@ -329,6 +341,25 @@ export default function App({
       window.clearInterval(timer);
     };
   }, [platform]);
+
+  useEffect(() => {
+    if (!loaded || platform !== "desktop") return;
+    let active = true;
+    const poll = () => {
+      void api
+        .getUpdateStatus()
+        .then((status) => {
+          if (active) setUpdateStatus(status);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 3_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [loaded, platform]);
 
   const handleConfirmNodeChange = async (host: HostInfo) => {
     const next = await api.confirmHostNodeChange(host.magicDnsName);
@@ -627,6 +658,70 @@ export default function App({
       setSettingsError("Couldn't update desktop alerts. Try again.");
     } finally {
       setSettingsPending(null);
+    }
+  };
+
+  const handleToggleAutoUpdate = async (enabled: boolean) => {
+    setSettingsPending("updates");
+    setSettingsError(null);
+    try {
+      setSettings(await api.setAutoUpdateEnabled(enabled));
+      if (!enabled) {
+        setUpdateDismissedVersion(null);
+        setUpdateError(null);
+        setUpdateStatus((previous) => ({
+          state: "idle",
+          currentVersion: previous.currentVersion,
+        }));
+      }
+    } catch {
+      setSettingsError("Couldn't update automatic updates. Try again.");
+    } finally {
+      setSettingsPending(null);
+    }
+  };
+
+  const handleCheckForUpdates = async () => {
+    if (updateActionPending) return;
+    setUpdateActionPending(true);
+    setUpdateError(null);
+    try {
+      const status = await api.checkForUpdates();
+      setUpdateStatus(status);
+      if (status.state === "ready_to_restart") {
+        setUpdateDismissedVersion(null);
+      }
+    } catch {
+      setUpdateStatus((previous) => ({
+        ...previous,
+        state: "error",
+        message: "Couldn't check for updates. Try again.",
+      }));
+    } finally {
+      setUpdateActionPending(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (updateActionPending) return;
+    setUpdateActionPending(true);
+    setUpdateError(null);
+    try {
+      await api.installUpdate();
+    } catch (error) {
+      setUpdateError(
+        isCommandError(error) && error.message
+          ? error.message
+          : "Couldn't install the update. Try again.",
+      );
+    } finally {
+      setUpdateActionPending(false);
+    }
+  };
+
+  const handleDismissUpdatePrompt = () => {
+    if (updateStatus.version) {
+      setUpdateDismissedVersion(updateStatus.version);
     }
   };
 
@@ -1439,8 +1534,14 @@ export default function App({
             settings={settings}
             pending={settingsPending}
             error={settingsError}
+            updateStatus={updateStatus}
+            updatePending={updateActionPending}
+            updateError={updateError}
             onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
             onToggleAlerts={handleToggleAlerts}
+            onToggleAutoUpdate={handleToggleAutoUpdate}
+            onCheckForUpdates={() => void handleCheckForUpdates()}
+            onInstallUpdate={() => void handleInstallUpdate()}
             onQuit={handleQuit}
           />
         ) : screen === "host-folder" && hostFolder ? (
@@ -1553,6 +1654,18 @@ export default function App({
           warning={quitWarning}
           onKeepRunning={() => setQuitWarning(null)}
           onQuitAnyway={handleQuitAnyway}
+        />
+      ) : null}
+
+      {updateStatus.state === "ready_to_restart" &&
+      updateStatus.version &&
+      updateDismissedVersion !== updateStatus.version ? (
+        <UpdateRestartDialog
+          status={updateStatus}
+          pending={updateActionPending}
+          error={updateError}
+          onRestart={() => void handleInstallUpdate()}
+          onLater={handleDismissUpdatePrompt}
         />
       ) : null}
 

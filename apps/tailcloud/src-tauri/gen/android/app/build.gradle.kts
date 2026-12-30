@@ -1,3 +1,4 @@
+import java.io.FileInputStream
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -14,6 +15,9 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val releaseKeystorePropertiesFile = rootProject.file("keystore.properties")
+val hasReleaseKeystore = releaseKeystorePropertiesFile.exists()
+
 android {
     compileSdk = 36
     namespace = "app.tailcloud"
@@ -24,6 +28,18 @@ android {
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+    }
+    signingConfigs {
+        create("release") {
+            if (hasReleaseKeystore) {
+                val properties = Properties()
+                FileInputStream(releaseKeystorePropertiesFile).use { properties.load(it) }
+                keyAlias = properties.getProperty("keyAlias")
+                keyPassword = properties.getProperty("password")
+                storeFile = file(properties.getProperty("storeFile"))
+                storePassword = properties.getProperty("password")
+            }
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -39,6 +55,9 @@ android {
             }
         }
         getByName("release") {
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                enable = true
             }

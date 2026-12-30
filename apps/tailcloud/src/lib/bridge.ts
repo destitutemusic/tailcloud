@@ -103,6 +103,24 @@ export interface FunnelStatus {
 export interface Settings {
   launchAtLogin: boolean;
   alertsEnabled: boolean;
+  autoUpdateEnabled: boolean;
+}
+
+export type UpdateState =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "ready_to_restart"
+  | "up_to_date"
+  | "error";
+
+export interface UpdateStatus {
+  state: UpdateState;
+  currentVersion: string;
+  version?: string | null;
+  notes?: string | null;
+  date?: string | null;
+  message?: string | null;
 }
 
 export type HostServiceState =
@@ -195,6 +213,11 @@ export const api = {
     invoke<Settings>("set_launch_at_login", { enabled }),
   setAlertsEnabled: (enabled: boolean) =>
     invoke<Settings>("set_alerts_enabled", { enabled }),
+  setAutoUpdateEnabled: (enabled: boolean) =>
+    invoke<Settings>("set_auto_update_enabled", { enabled }),
+  getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
+  checkForUpdates: () => invoke<UpdateStatus>("check_for_updates"),
+  installUpdate: () => invoke<void>("install_update"),
   openExternal: (url: string) => invoke<void>("open_external", { url }),
   copyText: (text: string) => invoke<void>("copy_text", { text }),
   requestQuit: () => invoke<QuitResponse>("request_quit"),

@@ -49,7 +49,7 @@ function bootstrap(overrides: Partial<Bootstrap> = {}): Bootstrap {
   return {
     startScreen: "welcome",
     folders: [],
-    settings: { launchAtLogin: true, alertsEnabled: true },
+    settings: { launchAtLogin: true, alertsEnabled: true, autoUpdateEnabled: true },
     tailscaleAvailable,
     tailscaleState: tailscaleAvailable ? "connected" : "missing",
     hostService: "stopped",
@@ -66,6 +66,7 @@ const defaultHandlers: Record<string, Handler> = {
   list_share_links: () => [],
   client_list_link_requests: () => [],
   mobile_take_shared_files: () => [],
+  get_update_status: () => ({ state: "idle", currentVersion: "0.1.0" }),
   get_link_request_policy: (args) => ({
     sharedFolderId: String(args?.sharedFolderId ?? "documents"),
     requestsEnabled: false,
@@ -632,11 +633,16 @@ describe("Settings, tray, and Quit warning seam", () => {
       bootstrap: () => settingsHome(),
       set_launch_at_login: (args) => {
         launchSetting = Boolean(args?.enabled);
-        return { launchAtLogin: launchSetting, alertsEnabled: true };
+        return {
+          launchAtLogin: launchSetting,
+          alertsEnabled: true,
+          autoUpdateEnabled: true,
+        };
       },
       set_alerts_enabled: (args) => ({
         launchAtLogin: launchSetting,
         alertsEnabled: Boolean(args?.enabled),
+        autoUpdateEnabled: true,
       }),
     });
     render(<App />);
@@ -762,6 +768,162 @@ describe("Settings, tray, and Quit warning seam", () => {
     expect(
       screen.getByRole("switch", { name: "Launch at login" }),
     ).toHaveAttribute("aria-checked", "true");
+  });
+});
+
+describe("Auto-update settings, prompt and non-blocking notices", () => {
+  const settingsHome = () =>
+    bootstrap({
+      startScreen: "home",
+      folders: [folder()],
+      tailscaleAvailable: true,
+    });
+
+  it("defaults automatic updates on, persists the toggle, and checks manually", async () => {
+    const user = userEvent.setup();
+    let autoUpdate = true;
+    mockInvoke({
+      bootstrap: () => settingsHome(),
+      get_update_status: () => ({
+        state: "idle",
+        currentVersion: "0.1.0",
+      }),
+      set_auto_update_enabled: (args) => {
+        autoUpdate = Boolean(args?.enabled);
+        return {
+          launchAtLogin: true,
+          alertsEnabled: true,
+          autoUpdateEnabled: autoUpdate,
+        };
+      },
+      check_for_updates: () => ({
+        state: "up_to_date",
+        currentVersion: "0.1.0",
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Home" });
+    await user.click(screen.getByRole("button", { name: /Settings/ }));
+
+    const autoSwitch = await screen.findByRole("switch", {
+      name: "Automatic updates",
+    });
+    expect(autoSwitch).toHaveAttribute("aria-checked", "true");
+    expect(
+      screen.getByText(
+        "Checks for updates at startup and periodically, downloads verified updates and asks before restarting.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Updates check automatically when TailCloud starts."),
+    ).toBeInTheDocument();
+
+    await user.click(autoSwitch);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", { name: "Automatic updates" }),
+      ).toHaveAttribute("aria-checked", "false"),
+    );
+    expect(callsTo("set_auto_update_enabled").at(-1)?.[1]).toEqual({
+      enabled: false,
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Check for updates" }),
+    );
+    expect(
+      await screen.findByText("TailCloud 0.1.0 is up to date."),
+    ).toBeInTheDocument();
+    expect(callsTo("check_for_updates")).toHaveLength(1);
+  });
+
+  it("prompts for restart when an update is ready, supports Later and retries restart errors", async () => {
+    const user = userEvent.setup();
+    const readyStatus = {
+      state: "ready_to_restart" as const,
+      currentVersion: "0.1.0",
+      version: "1.2.3",
+      notes: "Bug fixes and improvements.",
+    };
+    mockInvoke({
+      bootstrap: () => settingsHome(),
+      get_update_status: () => readyStatus,
+      install_update: () => {
+        throw {
+          code: "update_install_failed",
+          message: "Couldn't install the update. Try again.",
+        };
+      },
+    });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Home" });
+
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", {
+        name: "Restart to update TailCloud",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "TailCloud 1.2.3 has been downloaded and verified. Restart to finish updating.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText("Bug fixes and improvements."),
+    ).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Restart now" }));
+    expect(
+      await within(dialog).findByText("Couldn't install the update. Try again."),
+    ).toBeInTheDocument();
+    expect(callsTo("install_update")).toHaveLength(1);
+
+    await user.click(within(dialog).getByRole("button", { name: "Later" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Settings/ }));
+    expect(
+      await screen.findByText(
+        "TailCloud 1.2.3 is ready. Restart to finish updating.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Restart to update" }),
+    );
+    await waitFor(() => expect(callsTo("install_update")).toHaveLength(2));
+  });
+
+  it("shows a failed check as a non-blocking notice without blocking the app", async () => {
+    const user = userEvent.setup();
+    mockInvoke({
+      bootstrap: () => settingsHome(),
+      get_update_status: () => ({
+        state: "idle",
+        currentVersion: "0.1.0",
+      }),
+      check_for_updates: () => ({
+        state: "error",
+        currentVersion: "0.1.0",
+        message: "Couldn't check for updates. Try again.",
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Home" });
+    await user.click(screen.getByRole("button", { name: /Settings/ }));
+    await user.click(
+      await screen.findByRole("button", { name: "Check for updates" }),
+    );
+    expect(
+      await screen.findByText("Couldn't check for updates. Try again."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // The app remains usable; navigating back to Home works.
+    await user.click(screen.getByRole("button", { name: /Home/ }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Home" }),
+    ).toBeInTheDocument();
   });
 });
 
@@ -3651,7 +3813,7 @@ describe("Mobile Client shell (#28)", () => {
       startScreen: "devices",
       tailscaleAvailable: true,
       tailscaleState: "connected",
-      settings: { launchAtLogin: false, alertsEnabled: false },
+      settings: { launchAtLogin: false, alertsEnabled: false, autoUpdateEnabled: false },
       ...overrides,
     });
   }

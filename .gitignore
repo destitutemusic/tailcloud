@@ -10,6 +10,13 @@ apps/tailcloud/src-tauri/gen/*
 .env
 .env.*
 .DS_Store
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+keystore.properties
+*.key
+*.key.pub
 __pycache__/
 *.log
 .scratch/
