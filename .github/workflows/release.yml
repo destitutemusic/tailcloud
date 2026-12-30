@@ -94,7 +94,7 @@ jobs:
             platform: macos
             target: universal-apple-darwin
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
           - name: Linux x86_64 AppImage + deb
             os: ubuntu-22.04
             platform: linux
@@ -139,8 +139,10 @@ jobs:
         run: |
           args=(--ci --target "${{ matrix.target }}" --bundles ${{ matrix.bundles }})
           if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-            printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false}}' > updater-off.json
-            args+=(--config updater-off.json)
+            # Pass the override as an inline JSON string (not a relative file
+            # path): pnpm runs the Tauri CLI from apps/tailcloud, while the
+            # shell step's cwd is the repository root.
+            args+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
             echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building without updater artifacts for this run."
           fi
           pnpm --filter @tailcloud/app tauri build "${args[@]}"
