@@ -7,7 +7,9 @@ use tailcloud_core::host::{
     AttachError, RemoveError, SHARE_NAME_FALLBACK,
 };
 use tailcloud_core::links::{quit_warning, ActiveLinks, NoActiveLinks};
-use tailcloud_core::store::{prepare_private_data_dir, Store};
+#[cfg(unix)]
+use tailcloud_core::store::prepare_private_data_dir;
+use tailcloud_core::store::Store;
 use tailcloud_core::tailscale::{
     check_readiness, evaluate_readiness, parse_drive_list, parse_status_json, parse_version,
     parse_whois_json, DriveShare, PolicyRequirement, Readiness, TailscaleAdapter,

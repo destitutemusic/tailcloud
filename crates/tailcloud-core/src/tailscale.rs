@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -34,6 +34,8 @@ pub enum TailscaleError {
     WhoIsNoUser(String),
     /// A ServeConfig write lost the ETag/If-Match race.
     PreconditionFailed(String),
+    /// ServeConfig management has no LocalAPI transport on this OS.
+    UnsupportedPlatform(String),
 }
 
 impl fmt::Display for TailscaleError {
@@ -49,6 +51,12 @@ impl fmt::Display for TailscaleError {
             Self::WhoIsNoUser(message) => write!(f, "no Tailscale user for source: {message}"),
             Self::PreconditionFailed(message) => {
                 write!(f, "Tailscale Serve config changed concurrently: {message}")
+            }
+            Self::UnsupportedPlatform(message) => {
+                write!(
+                    f,
+                    "ServeConfig management is not available on this platform: {message}"
+                )
             }
         }
     }
@@ -363,15 +371,70 @@ fn tailscale_socket_path() -> Option<PathBuf> {
     .find(|path| path.exists())
 }
 
+/// Tailscale's default LocalAPI named pipe on Windows. Only administrators
+/// (and LocalSystem) may create a pipe under the ProtectedPrefix, so clients
+/// can trust that the service answering there is tailscaled. The pipe DACL
+/// grants local users read/write access; tailscaled performs its own LocalAPI
+/// authorization on top.
+///
+/// Source: tailscale/tailscale `paths/paths.go` (`WindowsProtectedPipePrefix`
+/// and `DefaultTailscaledSocket`, commit
+/// b3c6c81757947c70eb17104a2c5403dfbf3580a5) and
+/// `safesocket/pipe_windows.go` (`windowsSDDL`) in the same repository.
+#[cfg(windows)]
+pub const DEFAULT_TAILSCALE_PIPE: &str =
+    r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled";
+
+/// Windows LocalAPI pipe path. Tests can override it with
+/// `TAILCLOUD_TAILSCALE_PIPE` (or `TAILCLOUD_TAILSCALE_SOCKET`, mirroring the
+/// Unix override); the default stays separate.
+#[cfg(windows)]
+fn tailscale_pipe_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("TAILCLOUD_TAILSCALE_PIPE") {
+        return PathBuf::from(path);
+    }
+    if let Some(path) = std::env::var_os("TAILCLOUD_TAILSCALE_SOCKET") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(DEFAULT_TAILSCALE_PIPE)
+}
+
 type LocalApiHttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
-#[cfg(unix)]
+/// Shared HTTP/1.1-over-IPC request framing for the LocalAPI transport.
+fn build_localapi_request(
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("\r\n");
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
 fn localapi_http(
     method: &str,
     path: &str,
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<LocalApiHttpResponse, TailscaleError> {
+    let request = build_localapi_request(method, path, headers, body);
+    let response = localapi_roundtrip(&request)?;
+    parse_localapi_response(&response)
+}
+
+#[cfg(unix)]
+fn localapi_roundtrip(request: &[u8]) -> Result<Vec<u8>, TailscaleError> {
     use std::os::unix::net::UnixStream;
 
     let socket = tailscale_socket_path().ok_or(TailscaleError::NotRunning)?;
@@ -391,19 +454,8 @@ fn localapi_http(
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n");
-    for (name, value) in headers {
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    if !body.is_empty() {
-        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    request.push_str("\r\n");
     stream
-        .write_all(request.as_bytes())
-        .and_then(|_| stream.write_all(body))
+        .write_all(request)
         .and_then(|_| stream.flush())
         .map_err(|err| TailscaleError::CommandFailed {
             command: "serve-config".into(),
@@ -417,20 +469,68 @@ fn localapi_http(
             command: "serve-config".into(),
             message: err.to_string(),
         })?;
-    parse_localapi_response(&response)
+    Ok(response)
 }
 
-#[cfg(not(unix))]
-fn localapi_http(
-    _method: &str,
-    _path: &str,
-    _headers: &[(&str, &str)],
-    _body: &[u8],
-) -> Result<LocalApiHttpResponse, TailscaleError> {
-    Err(TailscaleError::CommandFailed {
+#[cfg(windows)]
+fn map_windows_pipe_error(err: std::io::Error, pipe: &Path) -> TailscaleError {
+    use std::io::ErrorKind;
+    let raw = err.raw_os_error();
+    // ERROR_FILE_NOT_FOUND (2), ERROR_PATH_NOT_FOUND (3), ERROR_BROKEN_PIPE
+    // (109), ERROR_PIPE_BUSY (231), ERROR_NO_DATA (232) and
+    // ERROR_PIPE_NOT_CONNECTED (233) all mean no usable tailscaled pipe.
+    let not_running = matches!(
+        err.kind(),
+        ErrorKind::NotFound
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+    ) || matches!(
+        raw,
+        Some(2) | Some(3) | Some(109) | Some(231) | Some(232) | Some(233)
+    );
+    if not_running {
+        return TailscaleError::NotRunning;
+    }
+    // ERROR_ACCESS_DENIED (5)
+    if err.kind() == ErrorKind::PermissionDenied || raw == Some(5) {
+        return TailscaleError::CommandFailed {
+            command: "serve-config".into(),
+            message: format!("cannot access {}: {err}", pipe.display()),
+        };
+    }
+    TailscaleError::CommandFailed {
         command: "serve-config".into(),
-        message: "ServeConfig management is not available on this platform".into(),
-    })
+        message: err.to_string(),
+    }
+}
+
+#[cfg(windows)]
+fn localapi_roundtrip(request: &[u8]) -> Result<Vec<u8>, TailscaleError> {
+    let pipe = tailscale_pipe_path();
+    let mut stream = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .map_err(|err| map_windows_pipe_error(err, &pipe))?;
+    // Named pipe handles are not buffered; write_all issues WriteFile directly.
+    stream
+        .write_all(request)
+        .map_err(|err| map_windows_pipe_error(err, &pipe))?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|err| map_windows_pipe_error(err, &pipe))?;
+    Ok(response)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn localapi_roundtrip(_request: &[u8]) -> Result<Vec<u8>, TailscaleError> {
+    Err(TailscaleError::UnsupportedPlatform(
+        "no LocalAPI transport for this OS".into(),
+    ))
 }
 
 fn parse_localapi_response(response: &[u8]) -> Result<LocalApiHttpResponse, TailscaleError> {
@@ -852,5 +952,92 @@ pub fn check_readiness(adapter: &dyn TailscaleAdapter) -> Readiness {
         Err(err) => Readiness::Unavailable {
             availability: TailscaleAvailability::Failed(err.to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localapi_request_framing_covers_get_and_if_match_post() {
+        let get = build_localapi_request("GET", "/localapi/v0/serve-config", &[], &[]);
+        assert_eq!(
+            String::from_utf8(get).unwrap(),
+            "GET /localapi/v0/serve-config HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+        );
+
+        let body = br#"{"TCP":{}}"#;
+        let post = build_localapi_request(
+            "POST",
+            "/localapi/v0/serve-config",
+            &[
+                ("Content-Type", "application/json"),
+                ("If-Match", "\"etag-1\""),
+            ],
+            body,
+        );
+        let text = String::from_utf8(post).unwrap();
+        assert!(text.starts_with("POST /localapi/v0/serve-config HTTP/1.1\r\n"));
+        assert!(text.contains("Host: local-tailscaled.sock\r\n"));
+        assert!(text.contains("Connection: close\r\n"));
+        assert!(text.contains("Content-Type: application/json\r\n"));
+        assert!(text.contains("If-Match: \"etag-1\"\r\n"));
+        assert!(text.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(text.ends_with("\r\n\r\n{\"TCP\":{}}"));
+    }
+
+    #[test]
+    fn localapi_response_parsing_keeps_status_headers_and_body() {
+        let response =
+            b"HTTP/1.1 200 OK\r\nETag: \"etag-7\"\r\nContent-Type: application/json\r\n\r\n{}\n";
+        let (status, headers, body) = parse_localapi_response(response).unwrap();
+        assert_eq!(status, 200);
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("etag") && value == "\"etag-7\""));
+        assert_eq!(body, b"{}\n");
+
+        assert!(matches!(
+            parse_localapi_response(b"no header terminator"),
+            Err(TailscaleError::InvalidOutput(_))
+        ));
+        assert!(matches!(
+            parse_localapi_response(b"HTTP/1.1 nope\r\n\r\n"),
+            Err(TailscaleError::InvalidOutput(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_platform_error_is_clear() {
+        let error = TailscaleError::UnsupportedPlatform("no LocalAPI transport for this OS".into());
+        let text = error.to_string();
+        assert!(text.contains("not available on this platform"));
+        assert!(text.contains("no LocalAPI transport for this OS"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pipe_errors_map_to_not_running_or_access_denied() {
+        let pipe = Path::new(DEFAULT_TAILSCALE_PIPE);
+        assert_eq!(
+            map_windows_pipe_error(std::io::Error::from_raw_os_error(2), pipe),
+            TailscaleError::NotRunning
+        );
+        assert_eq!(
+            map_windows_pipe_error(std::io::Error::from_raw_os_error(231), pipe),
+            TailscaleError::NotRunning
+        );
+        assert_eq!(
+            map_windows_pipe_error(std::io::Error::from_raw_os_error(232), pipe),
+            TailscaleError::NotRunning
+        );
+        match map_windows_pipe_error(std::io::Error::from_raw_os_error(5), pipe) {
+            TailscaleError::CommandFailed { message, .. } => {
+                assert!(message.contains("cannot access"));
+                assert!(message.contains(DEFAULT_TAILSCALE_PIPE));
+            }
+            other => panic!("expected CommandFailed, got {other:?}"),
+        }
     }
 }

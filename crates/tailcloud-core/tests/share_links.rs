@@ -3678,7 +3678,9 @@ fn link_server_logs_downloads_zip_uploads_xff_interruptions_and_alerts() {
     fs::create_dir(&inbox).unwrap();
     fs::write(inbox.join("a.txt"), b"alpha").unwrap();
     fs::write(inbox.join("b.txt"), b"beta").unwrap();
+    #[cfg(unix)]
     let big_path = folder.join("big.bin");
+    #[cfg(unix)]
     {
         let big = fs::File::create(&big_path).unwrap();
         big.set_len(32 * 1024 * 1024).unwrap();
@@ -3687,6 +3689,7 @@ fn link_server_logs_downloads_zip_uploads_xff_interruptions_and_alerts() {
     let clock = Arc::new(FixedClock::new(1_800_000_000));
     let file_link = create_link(&fake, &store, clock.as_ref(), "notes.md", None, Some(7)).unwrap();
     let zip_link = create_link(&fake, &store, clock.as_ref(), "Inbox", None, Some(7)).unwrap();
+    #[cfg(unix)]
     let big_link = create_link(&fake, &store, clock.as_ref(), "big.bin", None, Some(7)).unwrap();
     let drop_link = create_drop_link(
         &fake,
@@ -3847,28 +3850,32 @@ fn link_server_logs_downloads_zip_uploads_xff_interruptions_and_alerts() {
     }));
 
     // Interrupted download logs completed=false on client disconnect.
-    let before_big_events = store
-        .lock()
-        .unwrap()
-        .link_events_for(&big_link.id)
-        .unwrap()
-        .len();
-    abort_download(addr, &big_link.token);
-    assert!(wait_until(Duration::from_secs(15), || {
-        store
+    // The immediate-RST helper is Unix-only; Windows CI skips this sub-case.
+    #[cfg(unix)]
+    {
+        let before_big_events = store
             .lock()
             .unwrap()
             .link_events_for(&big_link.id)
             .unwrap()
-            .iter()
-            .any(|event| event.event == "download" && event.completed == Some(false))
-    }));
-    let big_events = store.lock().unwrap().link_events_for(&big_link.id).unwrap();
-    assert_eq!(big_events.len(), before_big_events + 1);
-    let interrupted_download = &big_events[0];
-    assert_eq!(interrupted_download.name.as_deref(), Some("big.bin"));
-    assert_eq!(interrupted_download.size_bytes, Some(32 * 1024 * 1024));
-    assert_eq!(interrupted_download.completed, Some(false));
+            .len();
+        abort_download(addr, &big_link.token);
+        assert!(wait_until(Duration::from_secs(15), || {
+            store
+                .lock()
+                .unwrap()
+                .link_events_for(&big_link.id)
+                .unwrap()
+                .iter()
+                .any(|event| event.event == "download" && event.completed == Some(false))
+        }));
+        let big_events = store.lock().unwrap().link_events_for(&big_link.id).unwrap();
+        assert_eq!(big_events.len(), before_big_events + 1);
+        let interrupted_download = &big_events[0];
+        assert_eq!(interrupted_download.name.as_deref(), Some("big.bin"));
+        assert_eq!(interrupted_download.size_bytes, Some(32 * 1024 * 1024));
+        assert_eq!(interrupted_download.completed, Some(false));
+    }
 
     // Alerts enabled at notification time: turning desktop alerts off
     // silences new notifications while the activity is still logged.

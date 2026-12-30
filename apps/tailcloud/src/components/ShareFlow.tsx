@@ -16,6 +16,7 @@ type ShareStep =
   | "creating"
   | "created"
   | "error"
+  | "unsupported-platform"
   | "funnel"
   | "host-offline";
 
@@ -85,7 +86,9 @@ export function ShareFlow({
       const status = await api.getFunnelStatus();
       applyFunnelStatus(status);
     } catch (error) {
-      if (isCommandError(error) && error.code === "tailscale_unavailable") {
+      if (isCommandError(error) && error.code === "unsupported_platform") {
+        setStep("unsupported-platform");
+      } else if (isCommandError(error) && error.code === "tailscale_unavailable") {
         setStep("host-offline");
       } else {
         setStep("error");
@@ -111,7 +114,9 @@ export function ShareFlow({
         setRecheckFailed(true);
       }
     } catch (error) {
-      if (isCommandError(error) && error.code === "tailscale_unavailable") {
+      if (isCommandError(error) && error.code === "unsupported_platform") {
+        setStep("unsupported-platform");
+      } else if (isCommandError(error) && error.code === "tailscale_unavailable") {
         setStep("host-offline");
       } else {
         setRecheckFailed(true);
@@ -137,6 +142,10 @@ export function ShareFlow({
       onCreated();
     } catch (error) {
       const code = isCommandError(error) ? error.code : "";
+      if (code === "unsupported_platform") {
+        setStep("unsupported-platform");
+        return;
+      }
       if (code === "tailscale_unavailable") {
         setStep("host-offline");
         return;
@@ -437,6 +446,30 @@ export function ShareFlow({
             onClick={onOpenLinks}
           >
             Open Links tab
+          </button>
+        </div>
+      </Dialog>
+    );
+  }
+
+  if (step === "unsupported-platform") {
+    const titleId = "share-unsupported-platform-title";
+    return (
+      <Dialog titleId={titleId} danger onEscape={onClose}>
+        <h2 id={titleId} className="dialog-title">
+          Public links aren&apos;t supported on this platform
+        </h2>
+        <p className="dialog-body">
+          TailCloud can create public Share Links only on Windows, macOS and
+          Linux Hosts with Tailscale ServeConfig support.
+        </p>
+        <div className="d-actions">
+          <button
+            type="button"
+            className="btn btn-outline"
+            onClick={onClose}
+          >
+            Close
           </button>
         </div>
       </Dialog>

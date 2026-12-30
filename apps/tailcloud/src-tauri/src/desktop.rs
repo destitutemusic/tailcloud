@@ -746,6 +746,10 @@ fn map_tailscale_error(err: TailscaleError) -> CommandError {
         TailscaleError::PreconditionFailed(message) => {
             CommandError::new("funnel_conflict", message)
         }
+        TailscaleError::UnsupportedPlatform(_) => CommandError::new(
+            "unsupported_platform",
+            "Public Share Links aren't supported on this platform.",
+        ),
         other => CommandError::new("funnel_error", other.to_string()),
     }
 }

@@ -323,6 +323,13 @@ impl RawServer {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // On Windows a socket accepted from a nonblocking
+                        // listener inherits nonblocking mode; make the
+                        // connection blocking so reads/writes behave like the
+                        // Unix test seam.
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         let handler = handler.clone();
                         let hits = thread_hits.clone();
                         let max_active = thread_max.clone();
