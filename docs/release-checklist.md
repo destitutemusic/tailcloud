@@ -65,7 +65,8 @@ signing configured) downloads all platform builds and produces:
 - `TailCloud_<version>_universal.dmg` (macOS installer, unsigned at the
   no-account boundary), `TailCloud...app.tar.gz` updater bundle and `.sig`.
 - `TailCloud_<version>_amd64.AppImage` + `.sig` and
-  `TailCloud_<version>_amd64.deb` (Linux x86_64).
+  `TailCloud_<version>_amd64.deb` + `.sig` (Linux x86_64; the `.deb.sig`
+  updater signature is emitted when updater signing is configured).
 - `TailCloud_<version>_arm64.apk` (Android arm64 release APK, signed).
 - `TailCloud-ios-simulator.zip` (iOS simulator app, unsigned debug).
 - `SHA256SUMS.txt` covering all artifacts (and `latest.json` when present).

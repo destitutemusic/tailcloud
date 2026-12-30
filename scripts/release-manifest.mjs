@@ -32,7 +32,7 @@ const DEFAULT_TAURI_CONFIG = "apps/tailcloud/src-tauri/tauri.conf.json";
 const WINDOWS_PRODUCT = /^TailCloud_.*-setup\.exe(?:\.sig)?$/;
 const MACOS_PRODUCT =
   /^TailCloud(?:_.*)?(?:\.dmg|\.app\.tar\.gz(?:\.sig)?)$/;
-const LINUX_PRODUCT = /^TailCloud_.+\.(?:AppImage(?:\.sig)?|deb)$/;
+const LINUX_PRODUCT = /^TailCloud_.+\.(?:AppImage(?:\.sig)?|deb(?:\.sig)?)$/;
 const ANDROID_PRODUCT = /^TailCloud_.+\.apk$/;
 const IOS_SIMULATOR_PRODUCT = /^TailCloud-ios-simulator\.zip$/;
 

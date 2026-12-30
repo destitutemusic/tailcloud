@@ -94,7 +94,7 @@ jobs:
             platform: macos
             target: universal-apple-darwin
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
           - name: Linux x86_64 AppImage + deb
             os: ubuntu-22.04
             platform: linux
