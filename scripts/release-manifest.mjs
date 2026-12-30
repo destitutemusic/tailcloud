@@ -25,6 +25,27 @@ const REPO_RELEASES_PREFIX =
   "https://github.com/destitutemusic/tailcloud/releases/download/";
 const DEFAULT_TAURI_CONFIG = "apps/tailcloud/src-tauri/tauri.conf.json";
 
+// Product artifact names emitted by Tauri for TailCloud. `collect`,
+// `checksums` and `build` only accept files matching these patterns, so
+// bundler helpers such as linuxdeploy-*.AppImage are never shipped or picked
+// up by the updater manifest.
+const WINDOWS_PRODUCT = /^TailCloud_.*-setup\.exe(?:\.sig)?$/;
+const MACOS_PRODUCT =
+  /^TailCloud(?:_.*)?(?:\.dmg|\.app\.tar\.gz(?:\.sig)?)$/;
+const LINUX_PRODUCT = /^TailCloud_.+\.(?:AppImage(?:\.sig)?|deb)$/;
+const ANDROID_PRODUCT = /^TailCloud_.+\.apk$/;
+const IOS_SIMULATOR_PRODUCT = /^TailCloud-ios-simulator\.zip$/;
+
+function isProductArtifact(name) {
+  return (
+    WINDOWS_PRODUCT.test(name) ||
+    MACOS_PRODUCT.test(name) ||
+    LINUX_PRODUCT.test(name) ||
+    ANDROID_PRODUCT.test(name) ||
+    IOS_SIMULATOR_PRODUCT.test(name)
+  );
+}
+
 function fail(message) {
   console.error(`release-manifest: ${message}`);
   process.exit(1);
@@ -92,6 +113,9 @@ function copyAssets(assetsDir, outDir) {
     if (name === ".DS_Store" || name === "SHA256SUMS.txt" || name === "latest.json") {
       continue;
     }
+    if (!isProductArtifact(name)) {
+      continue;
+    }
     if (copies.has(name)) {
       fail(`duplicate asset filename: ${name}`);
     }
@@ -127,13 +151,14 @@ function commandCollect(options) {
   fs.mkdirSync(outDir, { recursive: true });
   const matchers = {
     windows: (normalized) =>
-      normalized.includes("/bundle/nsis/") && /\.exe(\.sig)?$/.test(normalized),
+      normalized.includes("/bundle/nsis/") &&
+      WINDOWS_PRODUCT.test(path.posix.basename(normalized)),
     macos: (normalized) =>
       normalized.includes("/bundle/") &&
-      /(\.dmg|\.app\.tar\.gz|\.app\.tar\.gz\.sig)$/.test(normalized),
+      MACOS_PRODUCT.test(path.posix.basename(normalized)),
     linux: (normalized) =>
       normalized.includes("/bundle/") &&
-      /(\.AppImage|\.AppImage\.sig|\.deb)$/.test(normalized),
+      LINUX_PRODUCT.test(path.posix.basename(normalized)),
   };
   const matcher = matchers[platform];
   if (!matcher) {
@@ -319,9 +344,19 @@ function commandBuild(options) {
     fail(`version is not SemVer: ${version}`);
   }
   const files = copyAssets(assetsDir, outDir);
-  const windows = findSingle(files, /(^|\/)TailCloud_.*-setup\.exe$/, outDir, "Windows NSIS");
-  const macos = findSingle(files, /\.app\.tar\.gz$/, outDir, "macOS updater");
-  const linux = findSingle(files, /\.AppImage$/, outDir, "Linux AppImage");
+  const windows = findSingle(
+    files,
+    /^TailCloud_[^/]*-setup\.exe$/,
+    outDir,
+    "Windows NSIS",
+  );
+  const macos = findSingle(
+    files,
+    /^TailCloud(?:_.*)?\.app\.tar\.gz$/,
+    outDir,
+    "macOS updater",
+  );
+  const linux = findSingle(files, /^TailCloud_.+\.AppImage$/, outDir, "Linux AppImage");
   const urlBase = `${REPO_RELEASES_PREFIX}v${version}`;
   const entry = (artifact) => ({
     signature: artifact.signature,
