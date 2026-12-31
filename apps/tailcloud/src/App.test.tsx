@@ -1697,6 +1697,62 @@ describe("Client file browser actions and dialogs (#22)", () => {
     ).toBeDisabled();
   });
 
+  it("shows a distinct open-failure message when the downloaded file cannot be opened", async () => {
+    const user = userEvent.setup();
+    mockClient({
+      client_list_folder: () => [
+        fileEntry({ name: "Inbox", isDir: true, size: null, modified: "28 Dec, 09:14" }),
+        fileEntry({ name: "notes.md" }),
+      ],
+      client_download_file: () => {
+        throw { code: "open_failed", message: "No app can open this file." };
+      },
+    });
+    render(<App />);
+    await openFolder(user);
+
+    await user.click(
+      screen.getByRole("button", { name: "Actions for notes.md" }),
+    );
+    await user.click(
+      screen.getByRole("menuitem", { name: "Download / Open" }),
+    );
+    expect(
+      await screen.findByText("Downloaded notes.md, but couldn't open it."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Couldn't download notes.md. Try again."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the download-failure message for a download error", async () => {
+    const user = userEvent.setup();
+    mockClient({
+      client_list_folder: () => [
+        fileEntry({ name: "Inbox", isDir: true, size: null, modified: "28 Dec, 09:14" }),
+        fileEntry({ name: "notes.md" }),
+      ],
+      client_download_file: () => {
+        throw { code: "io_error", message: "disk full" };
+      },
+    });
+    render(<App />);
+    await openFolder(user);
+
+    await user.click(
+      screen.getByRole("button", { name: "Actions for notes.md" }),
+    );
+    await user.click(
+      screen.getByRole("menuitem", { name: "Download / Open" }),
+    );
+    expect(
+      await screen.findByText("Couldn't download notes.md. Try again."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Downloaded notes.md, but couldn't open it."),
+    ).not.toBeInTheDocument();
+  });
+
   it("uploads multiple selected files, shows progress, and reports failed files", async () => {
     const user = userEvent.setup();
     const firstUpload = deferred<void>();

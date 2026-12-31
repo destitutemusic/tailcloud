@@ -20,6 +20,9 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use tailcloud_core::clock::{Clock, SystemClock};
+use tailcloud_core::file_open::taildrive_error_code;
+#[cfg(target_os = "android")]
+use tailcloud_core::file_open::{open_downloaded_file, AndroidFileOpener, AndroidOpenRequest};
 use tailcloud_core::link_client::{
     ClientLinkRequest, LinkRequestClient, LinkRequestClientConfig, LinkRequestClientError,
     LinkRequestResult, LinkRequestSubmission, DEFAULT_LINK_REQUEST_TIMEOUT,
@@ -45,6 +48,35 @@ pub struct MobileRuntime {
     contexts: Mutex<HashMap<String, TaildriveHostContext>>,
     shared_files_path: PathBuf,
     shared_uploads_dir: PathBuf,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone)]
+struct AndroidFileOpenHandle(tauri::plugin::PluginHandle<tauri::Wry>);
+
+#[cfg(target_os = "android")]
+struct AndroidPluginFileOpener {
+    handle: tauri::plugin::PluginHandle<tauri::Wry>,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidFileOpener for AndroidPluginFileOpener {
+    fn open(&self, request: &AndroidOpenRequest) -> Result<(), String> {
+        self.handle
+            .run_mobile_plugin::<()>("open", request)
+            .map_err(|err| err.to_string())
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_file_open_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::<tauri::Wry, ()>::new("tailcloud-file-open")
+        .setup(|app, api| {
+            let handle = api.register_android_plugin("app.tailcloud", "FileOpenPlugin")?;
+            app.manage(AndroidFileOpenHandle(handle));
+            Ok(())
+        })
+        .build()
 }
 
 pub struct AppState {
@@ -160,16 +192,7 @@ fn taildrive_config_from_env() -> TaildriveConfig {
 }
 
 fn map_taildrive_error(err: TaildriveError) -> CommandError {
-    let code = match &err {
-        TaildriveError::AccessDenied => "access_denied",
-        TaildriveError::NotFound(_) => "not_found",
-        TaildriveError::Unreachable(_) => "unreachable",
-        TaildriveError::InvalidResponse(_) => "invalid_response",
-        TaildriveError::InvalidName(_) => "invalid_name",
-        TaildriveError::Conflict(_) => "conflict",
-        TaildriveError::Io(_) => "io_error",
-    };
-    CommandError::new(code, err.to_string())
+    CommandError::new(taildrive_error_code(&err), err.to_string())
 }
 
 fn map_link_request_error(err: LinkRequestClientError) -> CommandError {
@@ -421,13 +444,29 @@ fn client_download_file(
     fs::create_dir_all(&downloads_dir)
         .map_err(|err| CommandError::new("io_error", err.to_string()))?;
     let destination = downloads_dir.join(&name);
-    state
+    let download = state
         .taildrive
         .download_file(&tailnet, &machine, &share, &relative, &destination)
-        .map_err(map_taildrive_error)?;
-    app.opener()
-        .open_path(destination.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|err| CommandError::new("open_failed", err.to_string()))
+        .map(|()| destination.clone());
+    #[cfg(target_os = "android")]
+    {
+        let handle = app
+            .try_state::<AndroidFileOpenHandle>()
+            .map(|state| state.inner().0.clone())
+            .ok_or_else(|| {
+                CommandError::new("open_failed", "The Android file opener is unavailable.")
+            })?;
+        let opener = AndroidPluginFileOpener { handle };
+        return open_downloaded_file(download, &name, &opener)
+            .map_err(|err| CommandError::new(err.code(), err.message().to_string()));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        download.map_err(map_taildrive_error)?;
+        app.opener()
+            .open_path(destination.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|err| CommandError::new("open_failed", err.to_string()))
+    }
 }
 
 #[tauri::command]
@@ -646,6 +685,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android_file_open_plugin());
 
     let app = builder
         .setup(|app| {

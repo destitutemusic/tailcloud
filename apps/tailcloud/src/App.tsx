@@ -97,6 +97,7 @@ const KNOWN_COMMAND_CODES = new Set([
   "io_error",
   "tailscale_unavailable",
   "invalid_host",
+  "open_failed",
 ]);
 
 function toCommandError(error: unknown, fallbackCode: string): CommandError {
@@ -1185,8 +1186,12 @@ export default function App({
         clientPath,
         entry.name,
       );
-    } catch {
-      setClientActionError(`Couldn't download ${entry.name}. Try again.`);
+    } catch (error) {
+      if (isCommandError(error) && error.code === "open_failed") {
+        setClientActionError(`Downloaded ${entry.name}, but couldn't open it.`);
+      } else {
+        setClientActionError(`Couldn't download ${entry.name}. Try again.`);
+      }
     } finally {
       setClientDownloadingName(null);
     }
