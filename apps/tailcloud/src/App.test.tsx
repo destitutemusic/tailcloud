@@ -1143,6 +1143,39 @@ describe("Devices discovery, Other hosts, rail and port 47800 busy", () => {
     expect(callsTo("attach_folder")).toHaveLength(1);
     expect(callsTo("ensure_host_service")).toHaveLength(1);
   });
+
+  it("keeps the Host running when ensure_host_service reports a partial bind", async () => {
+    const user = userEvent.setup();
+    mockInvoke({
+      bootstrap: () => bootstrap(),
+      check_tailscale: () => ({ available: true, state: "connected" }),
+      check_readiness: () => ready,
+      choose_folder: () => "/home/user/Documents",
+      attach_folder: () => folder(),
+      ensure_host_service: () => ({
+        state: "running",
+        boundAddrs: ["100.111.215.101:47800"],
+        skippedAddrs: [
+          {
+            addr: "[fd7a:115c:a1e0::bc3b:d766]:47800",
+            error: "Cannot assign requested address (os error 10049)",
+          },
+        ],
+      }),
+    });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Get started" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Choose folder…" }),
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Home" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { level: 1, name: PORT_BUSY_TITLE }),
+    ).not.toBeInTheDocument();
+    expect(callsTo("ensure_host_service")).toHaveLength(1);
+  });
 });
 
 describe("Host local Shared Folder view (#22)", () => {

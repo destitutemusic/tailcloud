@@ -333,8 +333,18 @@ impl From<DiscoveredHost> for HostDto {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostServiceBindingDto {
+    addr: String,
+    error: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostServiceStatusDto {
     state: String,
+    bound_addrs: Vec<String>,
+    skipped_addrs: Vec<HostServiceBindingDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -628,6 +638,23 @@ fn ensure_host_service_state(state: &AppState) -> HostServiceState {
         notifier: state.notifier.clone(),
     }) {
         Ok(running) => {
+            if !running.skipped_addrs().is_empty() {
+                let bound: Vec<String> = running
+                    .local_addrs()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let skipped: Vec<String> = running
+                    .skipped_addrs()
+                    .iter()
+                    .map(|skipped| format!("{} ({})", skipped.addr, skipped.error))
+                    .collect();
+                eprintln!(
+                    "TailCloud: warning: 47800 Host service is partially bound on {}; skipped {}; the Host is still serving on the bound addresses.",
+                    bound.join(", "),
+                    skipped.join(", ")
+                );
+            }
             let announcer = Arc::new(HostAnnouncer::new(
                 state.tailscale.clone(),
                 hello,
@@ -879,11 +906,45 @@ async fn discover_hosts(state: State<'_, AppState>) -> Result<Vec<HostDto>, Comm
     Ok(hosts.into_iter().map(HostDto::from).collect())
 }
 
+fn host_service_status_dto(state: &AppState) -> HostServiceStatusDto {
+    let service_state = ensure_host_service_state(state);
+    let (bound_addrs, skipped_addrs) = if service_state == HostServiceState::Running {
+        state
+            .host_service
+            .lock()
+            .ok()
+            .and_then(|manager| {
+                manager.running.as_ref().map(|running| {
+                    let bound = running
+                        .local_addrs()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    let skipped = running
+                        .skipped_addrs()
+                        .iter()
+                        .map(|skipped| HostServiceBindingDto {
+                            addr: skipped.addr.to_string(),
+                            error: skipped.error.clone(),
+                        })
+                        .collect();
+                    (bound, skipped)
+                })
+            })
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    HostServiceStatusDto {
+        state: service_state.as_str().into(),
+        bound_addrs,
+        skipped_addrs,
+    }
+}
+
 #[tauri::command]
 fn ensure_host_service(state: State<'_, AppState>) -> HostServiceStatusDto {
-    HostServiceStatusDto {
-        state: ensure_host_service_state(&state).as_str().into(),
-    }
+    host_service_status_dto(&state)
 }
 
 #[tauri::command]
