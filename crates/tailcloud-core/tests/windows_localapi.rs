@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -26,11 +26,14 @@ use tailcloud_core::tailscale::{
     CliTailscale, ServeConfigSnapshot, TailscaleAdapter, TailscaleError, TailscaleStatus,
     DEFAULT_TAILSCALE_PIPE,
 };
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::RevertToSelf;
 use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -137,6 +140,18 @@ struct PipeServer {
 
 impl PipeServer {
     fn start(pipe: &str, responses: Vec<Response>) -> Self {
+        Self::start_with_impersonation(pipe, responses, false)
+    }
+
+    fn start_requiring_impersonation(pipe: &str, responses: Vec<Response>) -> Self {
+        Self::start_with_impersonation(pipe, responses, true)
+    }
+
+    fn start_with_impersonation(
+        pipe: &str,
+        responses: Vec<Response>,
+        require_impersonation: bool,
+    ) -> Self {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
         let count = responses.lock().unwrap().len();
@@ -177,13 +192,29 @@ impl PipeServer {
                         "ConnectNamedPipe failed with OS error {err}"
                     );
                 }
+                // Real tailscaled authenticates on the accepted connection
+                // before reading the request, which requires the client to
+                // have opened the pipe with an identifiable SQOS level.
+                let auth_error = if require_impersonation {
+                    impersonate_pipe_client(&file).err()
+                } else {
+                    None
+                };
                 let request = read_request(&mut file);
                 requests.lock().unwrap().push(request);
-                let response = responses
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .expect("a scripted LocalAPI response");
+                let response = if let Some(message) = auth_error {
+                    Response::text(
+                        401,
+                        "Unauthorized",
+                        &format!("authentication failed: {message}"),
+                    )
+                } else {
+                    responses
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("a scripted LocalAPI response")
+                };
                 file.write_all(&response.render()).unwrap();
                 file.flush().unwrap();
             }));
@@ -204,6 +235,23 @@ impl PipeServer {
         let guard = self.requests.lock().unwrap();
         guard.clone()
     }
+}
+
+fn impersonate_pipe_client(file: &File) -> Result<(), String> {
+    let handle: HANDLE = file.as_raw_handle();
+    let impersonated = unsafe { ImpersonateNamedPipeClient(handle) };
+    if impersonated == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "ImpersonateNamedPipeClient failed with OS error {err}"
+        ));
+    }
+    let reverted = unsafe { RevertToSelf() };
+    if reverted == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(format!("RevertToSelf failed with OS error {err}"));
+    }
+    Ok(())
 }
 
 fn read_request(file: &mut File) -> RequestRecord {
@@ -430,7 +478,7 @@ fn windows_localapi_funnel_status_share_link_creation_and_cleanup() {
         .into_iter()
         .collect(),
     );
-    let server = PipeServer::start(
+    let server = PipeServer::start_requiring_impersonation(
         &pipe,
         vec![
             Response::json(200, "OK", json!({})).with_etag("\"etag-status\""),
@@ -510,4 +558,72 @@ fn windows_localapi_funnel_status_share_link_creation_and_cleanup() {
     assert_eq!(requests[5].header("if-match"), Some("\"etag-mounted\""));
     let cleaned: Value = serde_json::from_slice(&requests[5].body).unwrap();
     assert_eq!(cleaned, json!({}));
+}
+
+#[test]
+fn windows_localapi_serve_config_requires_sqos_identification() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let pipe = unique_pipe("sqos-serve-config");
+    let _guard = EnvGuard::set("TAILCLOUD_TAILSCALE_PIPE", &pipe);
+    let adapter = CliTailscale::new();
+    let updated = json!({"TCP": {"443": {"HTTPS": true}}});
+    let server = PipeServer::start_requiring_impersonation(
+        &pipe,
+        vec![
+            Response::json(200, "OK", json!({})).with_etag("\"etag-sqos\""),
+            Response::json(200, "OK", json!({})),
+        ],
+    );
+
+    let snapshot = TailscaleAdapter::get_serve_config(&adapter)
+        .expect("SQOS identification must let an impersonating server identify the client");
+    assert_eq!(snapshot.config, json!({}));
+    assert_eq!(snapshot.etag.as_deref(), Some("\"etag-sqos\""));
+
+    TailscaleAdapter::set_serve_config(&adapter, &updated, Some("\"etag-sqos\""))
+        .expect("SQOS identification must let a ServeConfig POST succeed");
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/localapi/v0/serve-config");
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, "/localapi/v0/serve-config");
+    assert_eq!(requests[1].header("if-match"), Some("\"etag-sqos\""));
+    let posted: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(posted, updated);
+}
+
+#[test]
+fn windows_localapi_without_sqos_flags_gets_401_from_impersonating_server() {
+    let pipe = unique_pipe("sqos-missing");
+    let server = PipeServer::start_requiring_impersonation(
+        &pipe,
+        vec![Response::json(200, "OK", json!({}))],
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .expect("open fake LocalAPI pipe without SQOS flags");
+    file.write_all(
+        b"GET /localapi/v0/serve-config HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    file.flush().unwrap();
+    let mut response = Vec::new();
+    file.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(
+        text.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+        "expected 401 without SQOS flags, got: {text}"
+    );
+    assert!(
+        text.contains("authentication failed"),
+        "expected auth failure body, got: {text}"
+    );
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/localapi/v0/serve-config");
 }
