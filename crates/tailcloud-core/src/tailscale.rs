@@ -509,10 +509,18 @@ fn map_windows_pipe_error(err: std::io::Error, pipe: &Path) -> TailscaleError {
 
 #[cfg(windows)]
 fn localapi_roundtrip(request: &[u8]) -> Result<Vec<u8>, TailscaleError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION (0x0011_0000) lets
+    // tailscaled identify the caller with ImpersonateNamedPipeClient before
+    // reading the request. Without it, Windows treats the pipe client as
+    // anonymous and tailscaled answers 401 for ServeConfig calls.
+    const SECURITY_SQOS_IDENTIFICATION: u32 = 0x0011_0000;
     let pipe = tailscale_pipe_path();
     let mut stream = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(SECURITY_SQOS_IDENTIFICATION)
         .open(&pipe)
         .map_err(|err| map_windows_pipe_error(err, &pipe))?;
     // Named pipe handles are not buffered; write_all issues WriteFile directly.
