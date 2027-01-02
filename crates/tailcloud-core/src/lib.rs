@@ -6,6 +6,7 @@
 
 pub mod clock;
 pub mod discovery;
+pub mod file_open;
 pub mod funnel;
 pub mod hello;
 pub mod host;
