@@ -212,6 +212,28 @@ pub enum Readiness {
     PolicyRequired(PolicyRequirement),
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn tailscale_creation_flags() -> u32 {
+    CREATE_NO_WINDOW
+}
+
+/// Builds every `tailscale` CLI invocation. On Windows the CLI is a console
+/// app, so `CREATE_NO_WINDOW` keeps its console hidden while `Command::output`
+/// still pipes stdout and stderr for capture.
+fn tailscale_command(binary: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(binary);
+    command.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(tailscale_creation_flags());
+    }
+    command
+}
+
 /// Real adapter backed by the local `tailscale` CLI.
 #[derive(Debug, Clone)]
 pub struct CliTailscale {
@@ -241,7 +263,7 @@ impl CliTailscale {
 
     fn run(&self, args: &[&str]) -> Result<String, TailscaleError> {
         let command = format!("tailscale {}", args.join(" "));
-        let output: Output = match Command::new(&self.binary).args(args).output() {
+        let output: Output = match tailscale_command(&self.binary, args).output() {
             Ok(output) => output,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(TailscaleError::NotFound)
@@ -966,6 +988,34 @@ pub fn check_readiness(adapter: &dyn TailscaleAdapter) -> Readiness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn tailscale_command_preserves_binary_and_argument_order() {
+        let command = tailscale_command(
+            Path::new("tailscale-test-bin"),
+            &["status", "--json", "--peer"],
+        );
+        assert_eq!(command.get_program(), OsStr::new("tailscale-test-bin"));
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("status"),
+                OsStr::new("--json"),
+                OsStr::new("--peer"),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tailscale_command_uses_create_no_window() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        assert_eq!(tailscale_creation_flags(), CREATE_NO_WINDOW);
+        let command = tailscale_command(Path::new("tailscale"), &["status", "--json"]);
+        assert_eq!(command.get_program(), OsStr::new("tailscale"));
+    }
 
     #[test]
     fn localapi_request_framing_covers_get_and_if_match_post() {
